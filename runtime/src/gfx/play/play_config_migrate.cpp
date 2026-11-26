@@ -64,6 +64,38 @@ void apply_default_additions(Settings* s, int file_rev, std::string* added) {
     }
 }
 
+// A machine with fixed tuning (nxrt/host_device.h HostProfile::fixed_tuning: the PS5) offers no row for a machine_tuned key
+// (play_config_table.h), but its file may still hold one an earlier build let the player set: Scene Resolution 70 % caps
+// scene_auto's ceiling, VSync off breaks the locked frame rate, Uncompressed textures break the memory budget, and none could be
+// set back. A file below tuning_rev 1 takes the factory value of each, once, and is at 1 from then on: the start saves it at once
+// when a value was reset (play_startup.cpp, with a .bak unless one is there), else the next save writes it. A value set after that
+// (a test run's controls.ini, which says tuning_rev = 1) stays. Every other key is the file's. A counter of its own, not display_rev
+// (macOS's): a file carried from one machine to another has had only its own machine's revisions, and each counter says which.
+// A machine without fixed tuning writes 0: it lets the player set these keys, so a file carried back to the console is reset again.
+void apply_fixed_tuning_revision(Settings* s) {
+    if (!host_profile().fixed_tuning) {
+        s->tuning_rev = 0;
+        return;
+    }
+    if (s->tuning_rev >= kTuningRev) return;
+    const Settings factory = default_settings();
+    std::string reset;
+    for (const SettingDef& d : settings_table()) {
+        if (!d.machine_tuned || !setting_written(d)) continue;
+        const std::string want = setting_write(d, factory);
+        if (setting_write(d, *s) == want) continue;
+        std::string msg;
+        if (!setting_read(d, setting_key(d), want, s, &msg)) continue;   // the factory's own value: it reads back
+        if (!reset.empty()) reset += ", ";
+        reset += std::string(setting_key(d)) + " = " + want + " in [" + d.section + "]";
+    }
+    s->tuning_rev = kTuningRev;
+    if (reset.empty()) return;
+    s->migrated = true;
+    if (!s->migration_added.empty()) s->migration_added += ", ";
+    s->migration_added += reset;
+}
+
 }  // namespace cfg
 
 using namespace cfg;
@@ -76,18 +108,18 @@ const char* default_settings_text() {
 }
 
 Settings default_settings() {
-    Settings s;
+    Settings s = builtin_settings();
     std::string err;
-    // The factory text has a [bindings.*] section, so parse_settings does not look at the factory bindings again.
-    if (!parse_settings(default_settings_text(), &s, &err)) {
+    // The factory text has a [bindings.*] section, so parse_onto does not look at the factory bindings again.
+    if (!parse_onto(default_settings_text(), &s, &err, nullptr, true)) {
         s = builtin_settings();
         s.defaults_rev = defaults_rev();
     }
-    // The machine's own factory values: a phone holds 30 fps at best and its window system has one mode (nxrt/host_device.h).
-    if (host_is_phone()) {
-        s.display.fps_cap = 30;
-        s.display.window_mode = "borderless";
-    }
+    // The machine's own factory values over the game's (nxrt/host_device.h host_profile): a phone's 30 fps and one window mode, a console's
+    // pad and picture. Our own text: it parses, and it has no bindings, so the game's stay.
+    Settings machine = s;
+    if (parse_onto(host_profile().factory_settings, &machine, &err, nullptr, false)) s = machine;
+    if (host_profile().fixed_tuning) s.tuning_rev = kTuningRev;   // the factory values are where the revision leads
     return s;
 }
 

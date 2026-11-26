@@ -5,7 +5,7 @@
 //   - ReadFile/WriteFile take the position from an OVERLAPPED offset, not from the file pointer, so several threads
 //     may read one handle at once with no seek lock (fs_romfs.cpp:552 says so). That is pread/pwrite.
 //   - A short read at the end of the file is not an error; a read that starts at or past EOF returns FALSE with
-//     ERROR_HANDLE_EOF (fs_volume.cpp:101 branches on exactly that).
+//     ERROR_HANDLE_EOF (fs_volume.cpp HostFile::read branches on exactly that).
 //
 // Windows path separators are accepted: the callers build paths with L"\\" in places (nvn_shaders.cpp:1132) while
 // std::filesystem::path on POSIX uses '/'. A backslash is a legal file name character on macOS, so it is rewritten
@@ -106,7 +106,7 @@ HANDLE nxos_create_file(const char* path, DWORD access, DWORD share, void*, DWOR
     int fd = ::open(p.c_str(), oflags, 0644);
     bool is_dir = false;
     if (fd < 0 && (errno == EISDIR || errno == EACCES)) {
-        // A directory: opened read-only so FlushFileBuffers can fsync it (fs_volume.cpp flushes directories).
+        // A directory: opened read-only so FlushFileBuffers can fsync it (fs_journal.cpp flush_dir).
         fd = ::open(p.c_str(), O_RDONLY);
         is_dir = fd >= 0;
     }
@@ -203,7 +203,7 @@ BOOL FlushFileBuffers(HANDLE h) {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    // fsync works on a directory fd on Darwin too, which is how a rename is made durable (fs_volume.cpp:697).
+    // fsync works on a directory fd on Darwin too, which is how a rename is made durable (fs_journal.cpp flush_dir).
     if (::fsync(f->fd) != 0) {
         nxos_set_error_from_errno(errno);
         return FALSE;
@@ -265,7 +265,8 @@ BOOL SetEndOfFile(HANDLE h) {
 
 BOOL ReadProcessMemory(HANDLE, LPCVOID addr, LPVOID out, SIZE_T size, PSIZE_T got) {
     // The guest address space is the host address space (identity map), so this is a copy. The callers use it to probe
-    // an address without faulting (diag/sampler.cpp:76), so an unmapped range must fail rather than crash.
+    // an address without faulting (diag/sampler.cpp), so an unmapped or unreadable range must fail rather than crash: a code page
+    // may be execute-only (on the PS5 a system library's can be), and the sampler asks for the code bytes at any pc it sampled.
     if (got) *got = 0;
     if (!addr || !out) {
         SetLastError(ERROR_INVALID_PARAMETER);
@@ -275,7 +276,8 @@ BOOL ReadProcessMemory(HANDLE, LPCVOID addr, LPVOID out, SIZE_T size, PSIZE_T go
     const uintptr_t end = page + size;
     while (page < end) {
         MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(page), &mbi, sizeof mbi) != sizeof mbi || mbi.State != MEM_COMMIT) {
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(page), &mbi, sizeof mbi) != sizeof mbi || mbi.State != MEM_COMMIT ||
+            (mbi.Protect & 0xFF) == PAGE_NOACCESS) {
             SetLastError(ERROR_ACCESS_DENIED);
             return FALSE;
         }

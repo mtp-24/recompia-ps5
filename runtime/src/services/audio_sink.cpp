@@ -65,6 +65,8 @@ std::string platform_sink_name() {
     return "coreaudio";
 #elif defined(__linux__)
     return "sdl3";
+#elif defined(NXRT_PS5)
+    return "ps5";
 #else
     return {};
 #endif
@@ -116,6 +118,14 @@ std::shared_ptr<AudioSink> sink() {
                 NXLOG_W("audio", "SDL3 is not linked in this build: using the null sink (no sound)");
             } else if (!chosen->open(48000, 2)) {   // the real open comes with the first frames; this only finds out whether a device is there
                 NXLOG_W("audio", "SDL3 cannot open an output device: using the null sink (no sound)");
+                chosen.reset();
+            } else {
+                chosen->close();
+            }
+#elif defined(NXRT_PS5)
+            chosen = make_ps5_sink();
+            if (!chosen->open(48000, 2)) {   // the real open comes with the first frames; this only finds out whether the port opens
+                NXLOG_W("audio", "sceAudioOut cannot open the main output: using the null sink (no sound)");
                 chosen.reset();
             } else {
                 chosen->close();

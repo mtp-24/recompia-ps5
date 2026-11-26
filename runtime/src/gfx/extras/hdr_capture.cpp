@@ -113,7 +113,7 @@ bool decode_hdr_capture(CaptureFormat fmt, const uint8_t* raw, uint32_t w, uint3
 
     const size_t count = static_cast<size_t>(w) * h;
     const size_t bpp = capture_bytes_per_pixel(fmt);
-    std::vector<float> lin(count * 3);
+    std::vector<float> lin(linear_rgb ? count * 3 : 0);   // 100 MB at 4K: only when asked for
     std::vector<uint8_t> sdr, map;
     if (sdr_rgba) sdr.resize(count * 4);
     if (map_rgba) map.resize(count * 4);
@@ -122,7 +122,8 @@ bool decode_hdr_capture(CaptureFormat fmt, const uint8_t* raw, uint32_t w, uint3
     uint64_t above1 = 0, above2 = 0, above4 = 0;
 
     for (size_t i = 0; i < count; ++i) {
-        float* px = &lin[i * 3];
+        float one[3];
+        float* px = linear_rgb ? &lin[i * 3] : one;
         decode_pixel(fmt, raw + i * bpp, paper_white_nits, px);
 
         // Previews: negatives are 0.

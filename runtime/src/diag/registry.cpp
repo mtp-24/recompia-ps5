@@ -33,7 +33,12 @@ size_t diag_register_thread(const char* name, ::Ctx* ctx, uint64_t guest_tid) {
     r.host_handle = real;
     r.ctx = ctx;
     r.guest_tid = guest_tid;
+    ULONG_PTR stack_lo = 0, stack_hi = 0;
+    GetCurrentThreadStackLimits(&stack_lo, &stack_hi);
+    r.stack_lo = stack_lo;
+    r.stack_hi = stack_hi;
     t_ctx = ctx;
+    if (ctx) prof_allow_stop();   // where a stop has a cost, only while a [prof] tool that stops threads is configured (sampler.cpp)
     std::lock_guard<std::mutex> lk(g_lock);
     // reuse a free slot (host_tid == 0)
     for (size_t i = 0; i < g_threads.size(); i++)

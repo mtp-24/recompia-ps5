@@ -50,12 +50,31 @@ constexpr uint64_t kBarWindowMaxBytes = 272ull << 20;
 void set_settings_source(std::string (*fn)());
 
 // ---- GPU time (NVN back end, render thread) -------------------------------------------------------------------------------------
-// The back end will hand in GPU busy times (a discrete GPU with the report on). Without it the verdict comes from the CPU side.
+// The back end will hand in GPU busy times (a discrete GPU with the report on, or any GPU while a benchmark runs). Without it the verdict
+// comes from the CPU side.
 void set_gpu_timing(bool on);
 // Frames counted so far: the tag of GPU work recorded now (it belongs to the next frame presented).
 uint64_t frame_index();
 // GPU busy time of work recorded at frame_index() == tag, overlaps with earlier work already removed.
 void note_gpu_busy(uint64_t tag, uint64_t ns);
+// Every GPU busy time handed in so far, whatever its frame (the benchmark's GPU time per window, the automatic scene resolution's GPU
+// load where the kernel publishes none). gpu_timing_on: the back end hands them in.
+uint64_t gpu_busy_total_ns();
+bool gpu_timing_on();
+// The 3D scene's percent of the output per side now (the play mode's source; 100 without one): the benchmark's internal-resolution figures.
+void set_scene_scale_source(int (*fn)());
+int scene_scale_now();
+// The display's refresh rate in Hz (the play mode's source; 0 without one or when unknown): the benchmark's missed refreshes.
+void set_refresh_source(float (*fn)());
+float refresh_hz_now();
+// The settings source's text now (empty without one): the benchmark keeps it with its results. The hitch monitor's thread.
+std::string settings_now();
+
+// ---- benchmark ([bench], src/diag/bench.cpp) ------------------------------------------------------------------------------------------
+// [bench] seconds > 0: a fixed-length measurement of the frame times, the work behind them, the render thread's split, GPU busy time, the
+// CPU time of every thread and chosen gauges, per hitch-summary window, into the log and a JSON file, so runs compare (src/diag/bench.cpp).
+// While it is on the back end times every submission on any GPU. Read once.
+bool bench_on();
 
 // Per-pass GPU sample: true once after the report asked for one (render thread; the back end then times the passes of the submissions of
 // the next whole frame).

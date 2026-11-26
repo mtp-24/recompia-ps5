@@ -197,6 +197,31 @@ void read_texels(const Target& r, const NVNcopyRegion& g, uint8_t* dst, int64_t 
     else read_linear(r, g, dst, row, image);
 }
 
+// ---- memory census (nxrt/census.h): the formats of every texture the game initialises, drawn or not ---------------------------------
+std::atomic<int64_t> g_init_astc{0}, g_init_astc_bytes{0}, g_init_bc{0}, g_init_bc_bytes{0}, g_init_other{0}, g_init_other_bytes{0};
+std::atomic<bool> g_fmt_seen[512];
+GaugeHook g_init_gauges[] = {
+    {"census.tex_init.astc", [] { return g_init_astc.load(std::memory_order_relaxed); }},
+    {"census.tex_init.astc_bytes", [] { return g_init_astc_bytes.load(std::memory_order_relaxed); }},
+    {"census.tex_init.bc", [] { return g_init_bc.load(std::memory_order_relaxed); }},
+    {"census.tex_init.bc_bytes", [] { return g_init_bc_bytes.load(std::memory_order_relaxed); }},
+    {"census.tex_init.other", [] { return g_init_other.load(std::memory_order_relaxed); }},
+    {"census.tex_init.other_bytes", [] { return g_init_other_bytes.load(std::memory_order_relaxed); }},
+};
+
+// Counts one initialised texture (cumulative: initialisations, not live textures; a texture initialised again counts again, and one in a
+// virtual pool counts its whole storage) and logs the first of each NVN format.
+void census_texture_init(const FormatInfo* f, uint64_t storage, int w, int h) {
+    if (!f) return;
+    const int64_t b = static_cast<int64_t>(storage);
+    if (f->astc) { g_init_astc.fetch_add(1, std::memory_order_relaxed); g_init_astc_bytes.fetch_add(b, std::memory_order_relaxed); }
+    else if (f->bc) { g_init_bc.fetch_add(1, std::memory_order_relaxed); g_init_bc_bytes.fetch_add(b, std::memory_order_relaxed); }
+    else { g_init_other.fetch_add(1, std::memory_order_relaxed); g_init_other_bytes.fetch_add(b, std::memory_order_relaxed); }
+    const int k = f->nvn;
+    if (k >= 0 && k < 512 && !g_fmt_seen[k].exchange(true))
+        NXLOG_I("nvn", "census: first texture of format %s (%d): %dx%d, %llu bytes of storage", f->name, k, w, h, static_cast<unsigned long long>(storage));
+}
+
 // ---- entry points ---------------------------------------------------------------------------------------------------------
 NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* builder) {
     if (!texture || !builder) return 0;
@@ -230,6 +255,7 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
         t->voffset = static_cast<uint64_t>(std::max<ptrdiff_t>(0, info.offset));
     }
     t->storage_size = L.storage_size;
+    census_texture_init(L.fmt, L.storage_size, info.width, info.height);
     if (!pool->is_virtual)
         be::pool_note_placement(pool, static_cast<uint64_t>(info.offset), L.storage_size, "texture", info.width, info.height, info.format);
     t->block_linear = L.block_linear;

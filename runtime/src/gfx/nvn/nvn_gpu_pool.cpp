@@ -19,8 +19,10 @@
 #include <thread>
 #include <vector>
 #include <new>
+#include <unordered_map>
 #include <unordered_set>
 
+#include "nxrt/census.h"
 #include "nxrt/config.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/host_device.h"
@@ -62,6 +64,39 @@ std::unordered_set<uint64_t> g_logged;
 std::mutex g_live_mu;
 std::unordered_set<PoolGpu*> g_live;
 nxrt::GaugeCounter g_gauge_pools_live("nvn.pools_live");   // pools imported and not yet destroyed (g_live)
+
+// ---- memory census (nxrt/census.h) ------------------------------------------------------------------------------------------------
+// Every host-pointer import by its VkDeviceMemory, as a guest range [start, end): a host that must back imported memory in full holds their
+// union (chunks overlap their neighbour; the census merges them). Pool-copy shadows are VMA buffers and are not imports.
+std::mutex g_census_mu;
+std::unordered_map<VkDeviceMemory, std::pair<uint64_t, uint64_t>> g_census_imports;
+
+void census_import(VkDeviceMemory m, uint64_t start, uint64_t size) {
+    std::lock_guard<std::mutex> lk(g_census_mu);
+    g_census_imports[m] = {start, start + size};
+}
+
+void census_release(VkDeviceMemory m) {
+    std::lock_guard<std::mutex> lk(g_census_mu);
+    g_census_imports.erase(m);
+}
+
+// The memory census (nxrt/census.h) reads the live pools and the imports through this.
+void census_pools(census::PoolRanges* out) {
+    {
+        std::lock_guard<std::mutex> lk(g_live_mu);
+        for (const PoolGpu* g : g_live) out->pools.emplace_back(reinterpret_cast<uint64_t>(g->base), reinterpret_cast<uint64_t>(g->base) + g->size);
+    }
+    std::lock_guard<std::mutex> lk(g_census_mu);
+    for (const auto& kv : g_census_imports) {
+        out->imports.push_back(kv.second);
+        out->import_sum += kv.second.second - kv.second.first;
+    }
+}
+struct CensusSource {     // after g_live and the import table: taken back before they are destroyed
+    CensusSource() { census::set_pool_source(&census_pools); }
+    ~CensusSource() { census::set_pool_source(nullptr); }
+} g_census_source;
 
 // [nvn] pool_import_chunk_mb (default 64, rounded up to a multiple of 64; 0 = import every pool whole). A pool larger than one chunk is imported
 // in chunks of that many MiB plus a quarter of it overlapping the next chunk, each on the render thread the first time a draw, copy or texture
@@ -260,6 +295,13 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
         }
     }
 
+    // A host that backs memory as it is touched backs the range first: the GPU must never meet a page with no backing (nxrt/memory.h).
+    if (!mem::back(reinterpret_cast<uint64_t>(import_ptr), size)) {
+        if (first)
+            NXLOG_E(kTag, "pool %p %s %zu of %zu: the host could not back the range for the import", static_cast<void*>(g->base), what, index,
+                    count);
+        return import_failed(g, c, VK_ERROR_OUT_OF_HOST_MEMORY, what, index, count);
+    }
     VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     VkResult r;
     const auto tm0 = std::chrono::steady_clock::now();
@@ -308,6 +350,7 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     c.failed = false;
     if (!first) import_recovered(g, c, fails, since, what, index, count);
     counters().pools_imported.fetch_add(1);
+    census_import(c.mem, start, size);
     {   // a slow import stalls a vkQueueSubmit2 running beside it (the driver): size and where the time went, to tell page pinning from the rest
         const auto tm3 = std::chrono::steady_clock::now();
         auto msd = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -423,6 +466,7 @@ void destroy_chunk(PoolChunk& c) {
     }
     if (c.buffer) { vkDestroyBuffer(dev.device(), c.buffer, nullptr); vk_gauge_buffers().sub(1); }
     if (c.mem) {
+        census_release(c.mem);
         vkFreeMemory(dev.device(), c.mem, nullptr);
         vk_gauge_memory_allocs().sub(1);
         vk_gauge_memory_bytes().sub(static_cast<int64_t>(c.size));   // the size the allocation was made with

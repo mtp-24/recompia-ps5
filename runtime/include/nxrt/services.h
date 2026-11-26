@@ -124,7 +124,23 @@ uint64_t language_code_u64(Language l);  // the same string as the little-endian
 // The host folder game data is served from ([fs] romfs, default "game/romfs" relative to the working directory, resolved at first
 // use) and the folder save data lives in ([fs] save_dir, default %APPDATA%\<game save folder>\save, nxrt/game.h).
 std::string romfs_dir();
+// The save folder of the player: save_base_dir() itself, or on a console with several users (the PS5) a folder in it, so each user keeps
+// everything the runtime and the game keep there, and their own save archive (<save dir>-archive), apart: <save_base_dir>/<console user
+// id>, or <save_base_dir>/no-user when the started user could not be read (that run's saves are nobody's, and no user's are touched).
 std::string save_dir();
+// [fs] save_dir as configured (or its default): the save folder, or the folder the console users' save folders are in.
+std::string save_base_dir();
+// True for a name save_dir() takes in save_base_dir() on a console with several users: a user id (digits) or no-user.
+bool user_save_folder(const std::string& name);
+// The console user the title was started for (nxos_console_user: the PS5), read once. users false elsewhere; known false also when the
+// host has users and the started one could not be read.
+struct ConsoleUser {
+    bool users = false;   // the host starts a title for one of several users
+    bool known = false;
+    uint32_t id = 0;
+    std::string name;
+};
+const ConsoleUser& console_user();
 // [fs] romfs_base (default empty: none): a folder (or .nup) layered under [fs] romfs. The files of [fs] romfs win; every file it lacks is
 // served from here, as the console serves a patch over its base game. Set by the launcher for an update dumped without the base game's
 // files under it (fork #128).

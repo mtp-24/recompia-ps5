@@ -21,9 +21,13 @@ struct ThreadRecord {
     void* host_handle = nullptr;  // a real HANDLE opened with THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION
     ::Ctx* ctx = nullptr;         // guest registers of the thread (may be null for a host-only thread)
     uint64_t guest_tid = 0;       // kernel thread id (0 = none)
+    uint64_t stack_lo = 0, stack_hi = 0;   // its host stack [lo, hi) (GetCurrentThreadStackLimits at registration; 0, 0 = unknown):
+                                           // the frame-pointer walk of a stopped or faulted thread reads nothing outside it
 };
 // Registers the calling thread (duplicates the pseudo handle into a real one). Sets the thread-local "current Ctx" used by
-// the crash handler. Returns the record index (handle for diag_unregister_thread).
+// the crash handler. A thread with a ctx runs guest code; on the PS5 only such threads can be stopped for their host stack, and
+// only while a [prof] tool that stops threads is configured (prof_allow_stop); every other thread is reported as not suspendable
+// there, so the freeze watchdog reads its guest Ctx instead. Returns the record index (handle for diag_unregister_thread).
 size_t diag_register_thread(const char* name, ::Ctx* ctx, uint64_t guest_tid = 0);
 void diag_unregister_thread();                 // the calling thread; closes its handle
 ::Ctx* diag_thread_ctx();                      // thread-local current Ctx or nullptr
@@ -73,6 +77,13 @@ std::string crash_report_path();
 void prof_sampler_start();
 void prof_sampler_stop();
 void prof_sampler_label(const char* label);
+// The calling thread (one that runs guest code, from diag_register_thread) lets the [prof] tools that stop threads for their host
+// stack stop it: the sampler and the frame trace's stall dumps. Where a stop is a signal that can end a platform or driver wait with
+// EINTR (the PS5: guest threads wait in vkWaitSemaphores through nvnSyncWait, and HLE services block in platform calls), the
+// permission is given only while one of them is configured (`[prof] sample_hz` > 0, or `[prof] trace` with `stall_ms` > 0), an
+// explicit developer opt-in, and it then serves every stop (the freeze watchdog, diag_thread_dump, the dump_threads request); in
+// normal play no thread there is ever signalled. Elsewhere every thread can be stopped already and this does nothing.
+void prof_allow_stop();
 
 // ---- freeze watchdog ------------------------------------------------------------------------------------------------------
 // A thread checks every poll_ms whether diag_frame_tick() advanced; after `seconds` without a tick it dumps every registered
@@ -97,6 +108,17 @@ uint64_t diag_frame_count();
 // (false). While stopped the watchdog does not count, and the one frame interval across the stop is not a hitch. Desktop never calls it.
 void diag_set_suspended(bool on);
 uint64_t diag_suspend_count();         // how many times diag_set_suspended(true) was called
+// ---- start-up stages (src/diag/boot_stages.cpp) ------------------------------------------------------------------------------
+// A milestone of the run on its way into the game, named once by the code that reaches it (the game's boot code, the NVN front end's
+// "nvn bootstrap", the present path's "first frame", the game layer): one log line with the time and the host's memory pools. A name
+// already reached is ignored. [boot] stage_timeout_s > 0 ends a run that reaches no new stage in that many seconds (exit code 70);
+// [boot] end_at_stage = NAME ends it [boot] end_after_s seconds after the stage NAME (exit code 0). Any thread.
+void boot_stage(const char* name);
+bool boot_stage_reached(const char* name);   // the stage has been named (any thread)
+// Ends the process with `code` after `seconds` from a thread of its own (src/diag/end_backstop.cpp): armed by code that ends the run on
+// purpose before it logs and writes its report, which take locks a stuck thread may hold. Nothing when no thread can be made.
+void end_process_after(int code, unsigned seconds);
+
 // Extra sections of the freeze dump and of the crash report: each function returns text (it must never block: the process may be frozen
 // or crashing; take locks with try_lock and say "(busy)"). Registered once at start-up. in_crash_report = false keeps a section out of the
 // crash report (one it already has, like the frame times).

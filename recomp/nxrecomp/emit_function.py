@@ -4,6 +4,7 @@ import bisect
 
 from .lift import Lifter, Unimpl, bits
 from . import locals as localsmod
+from .locals_text import LABEL_DISPATCH
 from . import spin as spinmod
 
 
@@ -88,11 +89,11 @@ def lift_function(env, entry, text=True):
         skip = 'optnone' if cold.startswith('NX_OPTNONE') else 'unresolved br' if fn.has_br_fallback else None
         held = None
         if env.locals == localsmod.LEAN and env.flags_table is None and fn.has_br_fallback:
-            brs = [pc for pc, t in lines if 'goto ' + localsmod.LABEL_DISPATCH in t]
+            brs = [pc for pc, t in lines if 'goto ' + LABEL_DISPATCH in t]
             if brs and all(b in env.br_plain for b in brs):
                 held = env.lean_held                         # the dispatch reaches only addresses the program holds
         res = localsmod.apply(lines, trailer, pads, env.locals, env.locals_stats, skip, entry, env.flags_table,
-                              env.locals_summaries, held, env.lean_flows)
+                              env.locals_summaries, held, env.lean_flows, env.vec_locals)
         if res:
             lines, trailer, decl = res
     if not text:

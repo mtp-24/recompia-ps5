@@ -96,8 +96,38 @@ SIZE_T VirtualQuery(LPCVOID addr, MEMORY_BASIC_INFORMATION* mbi, SIZE_T len);
 SIZE_T VirtualQueryEx(HANDLE proc, LPCVOID addr, MEMORY_BASIC_INFORMATION* mbi, SIZE_T len);
 // macOS: [start, end) of the executable's __GUEST segment (cmake/guest_segment.py, 0x7000000000 + 72 GiB, slid by dyld).
 // False when the binary has none (a dylib, a unit test). The guest layout must fit inside it: see src/mem/memory.cpp.
-// Android: the whole guest layout (nxrt/memory.h), reserved PROT_NONE by the first question. Linux: none.
+// Android and the PS5: the whole guest layout (nxrt/memory.h), reserved by the first question. Linux: none.
 bool nxos_guest_reservation(uint64_t* start, uint64_t* end);
+
+#if defined(NXRT_PS5)
+// The console's free direct memory: every free area added up (sceKernelAvailableDirectMemorySize answers with one area, the largest, which
+// a freed block in the middle of the pool makes smaller with nothing lost). At most 1024 kernel calls; *cut is set when the scan stopped
+// there, and the sum is then a lower bound. os_ps5_vm.cpp.
+uint64_t nxos_ps5_direct_free(bool* cut);
+#endif
+
+// The host's memory pools that can run out before the process's footprint reaches the memory guard's limit (nxrt/memguard.h): the
+// PS5's direct and flexible memory and its CPU and GPU page-table units. Fills up to `cap` entries and returns how many there are (0 on
+// a host whose only limit is the footprint). `floor` is the free amount below which the run should end (the memory guard's default,
+// [memory] floor_<id> overrides it). The same pools in the same order every call. Never called from a signal handler; may allocate.
+struct NxosHostPool {
+    const char* id;       // "direct", "flexible", "pt_cpu", "pt_gpu": the [memory] floor_<id> key
+    const char* name;     // for the log: "direct memory"
+    bool bytes;           // free/total/floor are bytes (else units: page-table entries)
+    bool known;           // the kernel answered; false: free and total mean nothing this time
+    bool at_least;        // free is a lower bound (the kernel's answer was cut short)
+    uint64_t free, total, floor;
+};
+size_t nxos_host_pools(NxosHostPool* out, size_t cap);
+
+// Backs [p, p + n) now on a host that backs memory as it is touched (the PS5 with [memory] backing = lazy): a system call that reads or
+// writes there fails (EFAULT) on a page with no backing instead of faulting it in, and a GPU must never read one. True where the host
+// needs nothing (it backs up front, or the kernel backs on any access); false when the host could not back the range.
+bool nxos_back_range(const void* p, size_t n);
+
+// For the crash report: what the memory backend itself knows about the page at a, as text into buf (terminated); its length, 0 when the
+// backend keeps nothing of its own there (the PS5's lazy backing: the page's unit, its wanted and actual protection, the fault decisions).
+size_t nxos_vm_describe(uintptr_t a, char* buf, size_t cap);
 
 // Gives this thread a signal stack (64 KiB), so a handler can run when the thread's own stack is exhausted. Without it a
 // stack overflow is reported as a second fault inside the handler (the report then runs on the exhausted stack and dies),

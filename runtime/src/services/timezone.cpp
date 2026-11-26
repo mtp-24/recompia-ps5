@@ -18,6 +18,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <windows.h>   // the POSIX shim: nxos_local_offset
+
 #include <ctime>
 #include <cstdlib>
 #include <unistd.h>
@@ -449,15 +451,17 @@ bool build_host_rule(RuleImage& img, std::string& name) {
 }
 #else
 // ---- host rule (POSIX: Linux, macOS) ----
-// libc's localtime_r is the host zone: it follows $TZ and /etc/localtime, so no tz database is read here.
+// The host zone is the shim's local offset (nxos_local_offset: libc's localtime_r, which follows $TZ and /etc/localtime, or on the PS5
+// the console's own setting), so no tz database is read here. The abbreviation is libc's when it agrees on the offset, else numeric.
 
 bool local_type_at(int64_t t, HostType* out) {
+    bool dst = false;
+    if (!nxos_local_offset(t, &out->utoff, &dst)) return false;
+    out->isdst = dst;
     const time_t tt = static_cast<time_t>(t);
     struct tm tm{};
-    if (!localtime_r(&tt, &tm)) return false;
-    out->utoff = static_cast<int32_t>(tm.tm_gmtoff);
-    out->isdst = tm.tm_isdst > 0;
-    out->abbr = (tm.tm_zone && tm.tm_zone[0]) ? std::string(tm.tm_zone) : numeric_abbr(out->utoff);
+    const bool libc = localtime_r(&tt, &tm) && tm.tm_gmtoff == out->utoff && tm.tm_zone && tm.tm_zone[0];
+    out->abbr = libc ? std::string(tm.tm_zone) : numeric_abbr(out->utoff);
     return true;
 }
 

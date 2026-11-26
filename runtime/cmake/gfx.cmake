@@ -26,11 +26,11 @@ if(APPLE)
     # ASTC -> BC7 transcoder does not exist for macOS yet. Until it does the runtime hands the guest's ASTC blocks to
     # Metal as they are (docs/macos-port.md, M2), which needs no transcoder; nothing links the library.
     message(STATUS "nxrt: ASTC -> BC7 transcoder is Windows-only; macOS uses ASTC passthrough (src/os/os_posix_a2b.cpp, docs/macos-port.md D4)")
-elseif(NXRT_LINUX)
-    # tools/textures is an MSVC + ISPC build too, and Vulkan has no ASTC sampling to fall back on: Linux decodes the blocks with
-    # astcenc and encodes BC7 with bc7enc, both compiled from source into the runtime (src/os/os_posix_a2b.cpp). Nothing links
-    # the tools library here either.
-    message(STATUS "nxrt: ASTC -> BC7 transcoder: Linux uses astcenc + bc7enc (src/os/os_posix_a2b.cpp)")
+elseif(NXRT_LINUX OR NXRT_PS5)
+    # tools/textures is an MSVC + ISPC build too, and Vulkan has no ASTC sampling to fall back on: Linux and the PS5 decode the
+    # blocks with astcenc and encode BC7 with bc7enc, both compiled from source into the runtime (src/os/os_posix_a2b.cpp). Nothing
+    # links the tools library here either.
+    message(STATUS "nxrt: ASTC -> BC7 transcoder: astcenc + bc7enc (src/os/os_posix_a2b.cpp)")
 else()
     if(NOT EXISTS "${NXRT_A2B_DIR}/astc2bc7.lib" OR NOT EXISTS "${NXRT_A2B_DIR}/bc7e_ispc.lib")
         message(FATAL_ERROR "astc2bc7.lib not found in ${NXRT_A2B_DIR}: build tools/textures first (pwsh tools/textures/scripts/build.ps1) or set NXRT_A2B_DIR")
@@ -59,6 +59,12 @@ if(NOT NXRT_WINDOWS)
         set(NXRT_UPSCALER_FSR3 OFF)
     endif()
     list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "/src/gfx/extras/win_display\\.cpp$")
+endif()
+# The platform layer: SDL3's window and gamepads everywhere but the PS5, whose display and pad have their own (platform_ps5.cpp).
+if(NXRT_PS5)
+    list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "/src/gfx/platform(_place)?\\.cpp$")
+else()
+    list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "/src/gfx/platform_ps5\\.cpp$")
 endif()
 # Where the FidelityFX API comes from (extras/temporal_ffx_api.h): the signed DLLs on Windows, the built-in SDK elsewhere.
 if(NXRT_WINDOWS)
@@ -108,4 +114,11 @@ elseif(APPLE)
     # self-contained (no Vulkan SDK needed on a player's Mac). @executable_path is the search path.
     add_custom_command(TARGET nxrt_gfx_demo POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${NXRT_MOLTENVK_LIBRARY}" "$<TARGET_FILE_DIR:nxrt_gfx_demo>/libvulkan.1.dylib")
+endif()
+
+# PS5: the runtime's title without a game (apps/ps5_scene.cpp). Its "executable" is the link manifest cmake/ps5_toolchain.cmake writes;
+# tools/ps5/build_runtime.py links the title from it.
+if(NXRT_PS5)
+    add_executable(nxrt_ps5_scene apps/ps5_scene.cpp)
+    target_link_libraries(nxrt_ps5_scene PRIVATE nxrt_gfx)
 endif()

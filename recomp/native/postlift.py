@@ -27,7 +27,8 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE)))          # recomp/: the lifter's own statement analysis (read only)
-from nxrecomp import locals as L                                 # noqa: E402
+from nxrecomp import locals_flow as LF                           # noqa: E402
+from nxrecomp import locals_text as L                            # noqa: E402
 
 MARK = '/* postlift 2 */'
 SIG = re.compile(r'^(?:NX_OPTNONE |__attribute__\(\(noinline\)\) )?void ([fu])_([0-9a-f]+)\(Ctx \*__restrict c(, uint64_t rp)?\) \{$')
@@ -47,7 +48,7 @@ def escapes(s):
 def flow(stmts, pads, transfer, init):
     """Forward data flow over the statements (gotos, fall-throughs, landing pads as roots): in-sets, None where not reached.
     transfer(i, in) -> out; init: the set at every root. The join is union for may-sets (merge='or') or intersection."""
-    texts, index, succ, falls, roots = L._cfg(stmts, pads)
+    texts, index, succ, falls, roots = LF.cfg(stmts, pads)
     din = [None] * len(texts)
     work = []
     for r in roots:

@@ -15,6 +15,7 @@
 #include "core/pkp_guest.h"
 #include "core/pkp_language.h"
 #include "ui/pkp_key_guide.h"
+#include "ui/pkp_title_screen.h"
 #include "core/pkp_layout.h"
 #include "core/pkp_settings.h"
 
@@ -25,7 +26,7 @@ namespace nxrt::games::pkp {
 namespace {
 
 constexpr const char* kTag = "pkp";
-constexpr uint32_t kTitleSet = 152, kQuitGuide = 267;
+constexpr uint32_t kTitleSet = title_screen::kKeyGuideSet, kQuitGuide = 267;
 
 // "Quit Game" in the game's languages (0..8, the order of its text banks: the key guide bank's own "Settings" / "Quit" words checked)
 constexpr const char* kLabel[9] = {
@@ -81,8 +82,9 @@ void part_filled(::Ctx* c, const key_guide::Part& p) {
             lang, static_cast<unsigned long long>(lay));
 }
 
-// The title's key guides (set 152) are on screen.
-bool title_up() { return key_guide::shows(g.widget, kTitleSet); }
+// The title's key guides are on screen, and the game has not left the title: title_screen::up() still sees the set in the world (the
+// widget keeps it until a menu takes another), so g.widget, which frame() clears there, decides.
+bool title_up() { return g.widget && title_screen::up(); }
 
 // The title's Quit Game is a second instance of the same key guide layout: its own instance sends (+), only while the title's set is
 // shown (the widget reuses its part instances for later sets).

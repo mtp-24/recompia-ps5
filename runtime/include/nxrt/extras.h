@@ -125,6 +125,10 @@ int scene_upscale_watch();              // [gfx] scene_upscale_watch: 0 off, 1 s
 // file wins over it.
 void set_scene_upscale_live(int kind);
 void scene_auto_tick(int player_pct);
+// The frame cap the limiter paces to (0: none), from play mode at each change. Where the target follows the display's refresh (scene_auto_fps
+// 0 on a host that picks it), the target is never shorter than the cap's frame: a cap below the refresh is not a frame that runs late.
+void scene_auto_note_cap(double fps);
+bool scene_auto_wants_gpu_timing();     // [upscale] scene_auto is on and the kernel gives no GPU load: the back end times its submissions
 int upscale_scene_scale_player();
 UpscaleQuality upscale_quality();
 bool upscale_temporal();            // the mode is FSR 3, DLSS, DLAA or SGSR 2

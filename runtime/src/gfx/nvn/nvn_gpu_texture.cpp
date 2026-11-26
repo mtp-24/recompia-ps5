@@ -115,6 +115,19 @@ static gfx::ImageDesc make_desc(const Shape& s, VkFormat fmt, VkImageUsageFlags 
 // ---- creation -------------------------------------------------------------------------------------------------------------
 // Makes the image of t (or the failed marker when no format works). Stores the result in t->gpu, which is never null afterwards.
 // A new write generation for one level (level >= 0) or for all of them (level < 0).
+// The memory census class of a texture's image (vk_gauges.h): by the guest format, and for an uncompressed one whether it is a render target
+// (depth, or a colour texture made compressible, displayable or as a linear target, or written by the GPU since: tex_mark_gpu_written).
+static void census_note(const Texture& t, const TexGpu& g, VkImage img) {
+    if (!img || !g.fmt) return;
+    ImageClass c = ImageClass::Plain;
+    if (g.fmt->astc) c = ImageClass::Astc;
+    else if (g.fmt->bc) c = ImageClass::Bc;
+    else if (g.depth || g.gpu_written ||
+             (t.b.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)))
+        c = ImageClass::Target;
+    vk_census_image_class(img, c);
+}
+
 static void bump_gen(TexGpu& g, int level) {
     if (level >= 0) { g.wgen[std::min<uint32_t>(static_cast<uint32_t>(level), kGenLevels - 1)] = ++g_wgen_next; return; }
     for (uint64_t& w : g.wgen) w = ++g_wgen_next;
@@ -305,6 +318,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     std::string why2;
     if (device().create_image(make_desc(is, chosen, usage, flags), &g->img, &why2) != VK_SUCCESS)
         return fail("create_image: " + why2);
+    census_note(*t, *g, g->img.image);
     g_live_images.fetch_add(1);
     counters().textures_created.fetch_add(1);
     return g;
@@ -689,6 +703,7 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
         device().destroy_image(old);
     });
     g->img = ni;
+    census_note(*t, *g, g->img.image);
     g->base = s.base;
     g->layout = nl;
     bump_gen(*g, -1);
@@ -825,6 +840,7 @@ bool tex_enable_feedback_loop(Texture* t, Frame& f) {
         device().destroy_image(old);
     });
     g->img = ni;
+    census_note(*t, *g, g->img.image);
     g->layout = nl;
     g->usage = nu;
     bump_gen(*g, -1);
@@ -840,6 +856,7 @@ void tex_mark_gpu_written(Texture* t, int level) {
     TexGpu* g = tex_or_null(t);
     if (!g) return;
     bump_gen(*g, level);
+    if (!g->gpu_written && g->fmt && !g->fmt->astc && !g->fmt->bc) vk_census_image_class(g->img.image, ImageClass::Target);
     g->gpu_written = true;
     t->cpu_dirty.store(false);                   // the GPU data is the newer one until the CPU writes again
 }

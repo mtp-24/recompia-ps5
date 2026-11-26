@@ -59,3 +59,12 @@ typedef struct _THREADENTRY32 {
 HANDLE CreateToolhelp32Snapshot(DWORD flags, DWORD pid);
 BOOL Thread32First(HANDLE snap, PTHREADENTRY32 te);
 BOOL Thread32Next(HANDLE snap, PTHREADENTRY32 te);
+
+// The entry points of the C library and kernel calls the runtime makes most (clock_gettime, the waits and sleeps, the locks, read and
+// write; on the PS5 also _umtx_op and sceKernelUsleep), each as the program calls it (the address its import resolved to), for a
+// profiler that names a sampled pc in one of them (diag/sampler.cpp). Fills up to `cap`; returns how many it filled.
+typedef struct NxosLibcEntry {
+    const char* name;
+    uint64_t addr;
+} NxosLibcEntry;
+size_t nxos_libc_entries(NxosLibcEntry* out, size_t cap);

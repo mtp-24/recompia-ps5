@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "nxrt/file_write.h"
+#include "nxrt/host_device.h"
 #include "play_types.h"
 
 namespace nxrt::play {
@@ -48,7 +49,8 @@ bool load_settings(const std::string& path, Settings* out, std::string* err, std
 }
 
 bool save_settings(const std::string& path, const Settings& s, std::string* err) {
-    return write_file_atomic(path, format_settings(s), err);
+    const std::string text = host_profile().sparse_settings ? format_settings_sparse(s, default_settings()) : format_settings(s);
+    return write_file_atomic(path, text, err);
 }
 
 }  // namespace nxrt::play

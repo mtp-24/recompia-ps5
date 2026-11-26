@@ -104,6 +104,7 @@ void fps_group(UiHost& host, Page& p) {
         set_fps_live(host, f);
     }
 
+    if (!nxrt::host_profile().keyboard_mouse) return;   // the hotkey is a keyboard key
     const std::string key = input_name(fps.key);
     ImGui::Text("Hotkey: %s", key.empty() ? "?" : key.c_str());
     ImGui::SameLine();
@@ -370,7 +371,7 @@ void framerate_group(UiHost& host, const LiveStatus& live, Page& p) {
     char cap[32];
     fps_label(d.fps_cap, cap, sizeof cap);
     if (ImGui::BeginCombo("Frame limit", cap)) {
-        const bool phone = nxrt::host_is_phone();
+        const bool phone = nxrt::host_profile().kind == nxrt::HostKind::Phone;   // its own list: whole divisors of the refresh
         const int* list = phone ? kFpsPhoneChoices : kFpsChoices;
         const size_t n = phone ? std::size(kFpsPhoneChoices) : std::size(kFpsChoices);
         for (size_t i = 0; i < n; ++i) {
@@ -473,11 +474,15 @@ void resolution_group(Page& p) {
     }
 }
 void display_page(UiHost& host, const LiveStatus& live, Page& p) {
-    window_group(live, p);
-    framerate_group(host, live, p);
-    resolution_group(p);
-    upscale_group(p);
-    latency_group(p);
+    if (nxrt::host_profile().window_system) window_group(live, p);   // a console has no window to arrange (nxrt/host_device.h)
+    if (nxrt::host_profile().fixed_tuning) {   // the machine tunes frame pacing, resolution, upscaling and latency itself: the counter alone
+        fps_group(host, p);
+    } else {
+        framerate_group(host, live, p);
+        resolution_group(p);
+        upscale_group(p);
+        latency_group(p);
+    }
 
     ImGui::SeparatorText("Live");
     ImGui::Text("Window: %s, present mode: %s", cstr(live.window_mode), cstr(live.present_mode));

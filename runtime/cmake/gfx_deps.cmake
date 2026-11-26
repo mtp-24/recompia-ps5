@@ -109,6 +109,24 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(A
     set(SDL_HIDAPI_LIBUSB_SHARED ON CACHE BOOL "" FORCE)
 endif()
 
+# PS5: SDL is built for what the graphics shell uses besides the platform layer: key and scancode names, SDL_iostream and
+# SDL_Surface for screenshots, the timer. The window, the pad and the audio go through the console's own APIs
+# (src/gfx/platform_ps5.cpp, src/services/audio_ps5.cpp), so every SDL device subsystem and every desktop backend is left out.
+if(NXRT_PS5)
+    foreach(_nxrt_sdl_off AUDIO VIDEO GPU RENDER CAMERA JOYSTICK HAPTIC HIDAPI POWER SENSOR DIALOG TRAY DBUS IBUS LIBURING X11 WAYLAND
+                          KMSDRM OPENGL OPENGLES VULKAN OFFSCREEN PIPEWIRE ALSA JACK PULSEAUDIO SNDIO OSS DLOPEN_NOTES RPATH LIBUDEV
+                          SYSTEM_ICONV ASSEMBLY)
+        set(SDL_${_nxrt_sdl_off} OFF CACHE BOOL "" FORCE)
+    endforeach()
+    set(SDL_UNIX_CONSOLE_BUILD ON CACHE BOOL "" FORCE)   # no X11 or Wayland, on purpose
+    # The SDK's headers declare these, so SDL's symbol checks (which only compile here: cmake/ps5_toolchain.cmake) find them, but the
+    # console's libc exports none of them; SDL's own versions are used instead. A title cannot start processes (no vfork): SDL's
+    # process subsystem is its dummy.
+    foreach(_nxrt_sdl_missing WCSLCPY WCSLCAT WCSNLEN VFORK)
+        set(LIBC_HAS_${_nxrt_sdl_missing} "" CACHE INTERNAL "")
+    endforeach()
+endif()
+
 FetchContent_MakeAvailable(sdl3 vulkan_headers volk vma imgui zstd)
 
 # SDL drops to linking libusb directly when it cannot name the DLL behind the import library, which would make the runtime
@@ -135,6 +153,11 @@ file(GLOB NXRT_ZSTD_SOURCES "${zstd_SOURCE_DIR}/lib/common/*.c" "${zstd_SOURCE_D
 add_library(nxrt_zstd STATIC ${NXRT_ZSTD_SOURCES})
 target_include_directories(nxrt_zstd SYSTEM PUBLIC "${zstd_SOURCE_DIR}/lib")
 target_compile_definitions(nxrt_zstd PRIVATE ZSTD_DISABLE_ASM)
+if(NXRT_PS5)
+    # zstd's tracing hooks are weak functions it calls only when they are defined; the PS5 title's post-link check (tools/ps5/ps5_link.py)
+    # refuses any import no system library exports, a weak one included.
+    target_compile_definitions(nxrt_zstd PRIVATE ZSTD_TRACE=0)
+endif()
 set_target_properties(nxrt_zstd PROPERTIES C_STANDARD 11)
 
 # volk (loader) next to the Vulkan headers; the Vulkan headers come from the pin, not from the installed SDK.
@@ -147,6 +170,9 @@ elseif(ANDROID)
     # The surface comes from SDL through VK_KHR_android_surface; the NDK has no X11 or Wayland headers. volk and SDL open the
     # same loader, the system's libvulkan.so.
     target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR)
+elseif(NXRT_PS5)
+    # The surface comes from VK_KHR_display (src/gfx/platform_ps5.cpp), which no platform define guards.
+    target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # The surface comes from SDL, but the extensions it reports have to be types volk knows. X11 is always there (Xwayland
     # counts); Wayland only when its headers are installed, which keeps the build free of a libwayland-dev requirement.
@@ -190,3 +216,6 @@ add_library(nxrt_imgui STATIC
 target_include_directories(nxrt_imgui SYSTEM PUBLIC "${imgui_SOURCE_DIR}" "${imgui_SOURCE_DIR}/backends")
 target_compile_definitions(nxrt_imgui PUBLIC IMGUI_IMPL_VULKAN_USE_VOLK)
 target_link_libraries(nxrt_imgui PUBLIC nxrt_volk)
+if(NXRT_PS5)
+    target_compile_definitions(nxrt_imgui PRIVATE IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS)   # its "open a URL" forks; a title cannot
+endif()

@@ -4,6 +4,7 @@
 //   seconds since log_init, level letter (E W I D T), host thread id, guest/host thread name (log_set_thread_name).
 #pragma once
 #include <cstdarg>
+#include <cstddef>
 #include <cstdint>
 
 namespace nxrt {
@@ -16,7 +17,7 @@ enum class LogLevel : int { Off = -1, Error = 0, Warn = 1, Info = 2, Debug = 3, 
 constexpr int kLogKeepMax = 20;   // the most launches LogOptions::keep_launches keeps; older ones up to this are deleted too
 
 struct LogOptions {
-    const char* path = nullptr;      // null: "nxrt.log" in the current directory ("" = no file)
+    const char* path = nullptr;      // null: the host's default, "nxrt.log" in the current directory (none on the PS5); "" = no file
     LogLevel level = LogLevel::Info;
     bool to_stderr = true;           // mirror lines at Warn and above to stderr (everything with stderr_all)
     bool stderr_all = false;
@@ -35,6 +36,11 @@ LogLevel log_level();
 bool log_enabled(LogLevel l);          // l <= current level
 const char* log_path();                // path of the file actually open ("" when none)
 double log_elapsed();                  // seconds since log_init: the first number of a line's prefix
+// Bytes of lines still waiting to be written to stderr, where stderr is the log channel (facts::kLogIsStderr: there a thread of its own
+// writes them, so a burst never blocks the thread that logs); 0 elsewhere. Lock-free, for the end of the process.
+size_t log_stderr_pending();
+// Milliseconds until the lines already written there have left that channel (its reader's rate, estimated); 0 elsewhere. Lock-free.
+uint32_t log_stderr_drain_ms();
 void log_set_thread_name(const char* name);   // copied; shown in the line prefix of this thread
 const char* log_thread_name();
 // Every name given with log_set_thread_name, for a reader on another thread: fn(host thread id, the thread's creation time as GetThreadTimes

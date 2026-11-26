@@ -45,8 +45,9 @@ void audio_page(Page& p) {
         mark(p);
     }
     tip("The volume of everything the game plays, applied as a gain in the audio output. [audio] volume in the ini or NXRT_AUDIO_VOLUME wins at the start.");
-    if (ImGui::Checkbox("Mute when the window is not in focus", &a.mute_unfocused)) mark(p);
+    if (nxrt::host_profile().window_system && ImGui::Checkbox("Mute when the window is not in focus", &a.mute_unfocused)) mark(p);
 
+    if (!nxrt::host_profile().audio_devices) return;   // the system routes the sound (a console: nxrt/host_device.h)
     ImGui::SeparatorText("Output");
     if (!p.audio_loaded) load_audio_devices(p);
     const bool is_default = a.device.empty() || a.device == "default";

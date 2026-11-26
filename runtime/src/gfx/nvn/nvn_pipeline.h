@@ -243,12 +243,23 @@ inline std::atomic<int>& compiles_in_flight() {
     static std::atomic<int> n{0};
     return n;
 }
+// What the driver said of one pipeline it created (creation feedback, core in Vulkan 1.3, which the device needs): the gauges
+// nvn.pipe.cache_hits / cache_misses (found in the pipeline cache or not) and nvn.pipe.create_us (time spent creating). Any thread.
+void note_pipeline_feedback(const VkPipelineCreationFeedback& fb, uint64_t ticks);
 inline VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo* gi, VkPipeline* out) {
+    VkPipelineCreationFeedback fb{};
+    VkPipelineCreationFeedbackCreateInfo fi{VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO};
+    fi.pPipelineCreationFeedback = &fb;
+    VkGraphicsPipelineCreateInfo g = *gi;
+    fi.pNext = g.pNext;
+    g.pNext = &fi;
     compiles_in_flight().fetch_add(1, std::memory_order_relaxed);
     const uint64_t t0 = nxrt::hitch_ticks();
-    const VkResult r = vkCreateGraphicsPipelines(dev, cache, 1, gi, nullptr, out);
-    if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - t0);
+    const VkResult r = vkCreateGraphicsPipelines(dev, cache, 1, &g, nullptr, out);
+    const uint64_t ticks = nxrt::hitch_ticks() - t0;
+    if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, ticks);
     compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
+    if (r == VK_SUCCESS) note_pipeline_feedback(fb, ticks);
     return r;
 }
 

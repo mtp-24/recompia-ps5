@@ -27,10 +27,13 @@ std::string symbols_map_path();   // the file the last symbols_load_map read (""
 size_t symbols_load_map_text(const std::string& text);
 size_t symbols_count();
 #if !defined(_WIN32)
-// Fills the image table the POSIX lookup uses: call once, before any thread starts (crash_install does). POSIX has no linker
+// Fills the image table the POSIX lookup uses, once (later calls return at once): before any thread starts (crash_install does;
+// the sampling profiler asks again when it starts, in case the crash handler is off). POSIX has no linker
 // map, so the table is the whole symbolizer there, and it must be readable without dyld's lock (a faulting thread may hold it).
 void symbols_snapshot_images();
 uint64_t symbols_main_base();   // the main executable's load address (0 when the snapshot has not run)
+// The main executable's range [lo, hi) as the snapshot found it (the PS5: the eboot's code). False when the snapshot has not run.
+bool symbols_main_range(uint64_t* lo, uint64_t* hi);
 #endif
 // Resolve a host code address. Never throws, never allocates beyond the returned strings, safe to call from the crash handler
 // only when symbols_load_map has run earlier (the lookup itself allocates strings: the crash handler tolerates that).

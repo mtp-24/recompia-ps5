@@ -20,6 +20,52 @@ bool host_is_steam_deck();
 // a 30 fps limit, borderless); a player's own choice is never changed.
 bool host_is_phone();
 
+// ---- the host profile (src/host_profile.cpp) ---------------------------------------------------------------------------------------
+// What kind of machine plays, what its player can use, and this machine's own factory settings: one answer for the settings pages (the
+// F1 page and the game's own Settings screen hide the rows the machine has no use for), play::default_settings (this machine's factory
+// values over the game's) and the settings file's writer (a sparse file where the machine asks for one).
+enum class HostKind : unsigned char { Desktop, Phone, Console };   // a handheld is a desktop here; host_is_handheld() tells it apart
+// When the picture can go out in HDR, so the HDR settings apply (host_hdr_output): always (a desktop: a player may force HDR on a monitor
+// that reports none), or only when the display takes HDR (a console: its title cannot send HDR to an SDR TV, so the rows would do nothing).
+// HDR is decided as the picture starts; a display that changes later is followed at the next start.
+enum class HdrOutput : unsigned char { Always, WhenDisplayHdr };
+struct HostProfile {
+    HostKind kind = HostKind::Desktop;
+    bool window_system = true;      // a window the player arranges: window mode, size, monitor
+    bool keyboard_mouse = true;     // a keyboard and a mouse are played with: their bindings, keys and the mouse settings
+    HdrOutput hdr_output = HdrOutput::Always;
+    bool sparse_settings = false;   // controls.ini holds only what differs from this machine's factory settings (and [meta])
+    const char* factory_settings = "";   // settings-file text over the game's factory settings: this machine's own factory values
+    // The output's refresh rate is picked once, as the title opens the output ([display] refresh_rate: platform::InitOptions::refresh_hz),
+    // so the settings pages offer it, and the frame rate the machine's factory values hold is the display's refresh ([upscale]
+    // scene_auto_fps 0 aims for it). A window system that decides the refresh itself (a desktop, a phone): false.
+    bool refresh_choice = false;
+    // [nvn] submit_thread auto is also on where the output refreshes at least this fast (platform::display_refresh_hz); 0: the refresh does
+    // not turn it on.
+    float submit_thread_hz = 0.f;
+    // The machine's own tuning of frame pacing, resolution, upscaling and the renderer's driver options is the only one it supports: the
+    // settings pages do not offer those rows (a tab left without rows has no cell in the bar). Their keys are still read from
+    // controls.ini, so a test run can set them; a file below [meta] tuning_rev 1 has them put back to the factory values once
+    // (play_config_migrate.cpp apply_fixed_tuning_revision).
+    bool fixed_tuning = false;
+    // The player picks the sound's output device ([audio] device); false where the system routes the sound itself (the PS5's audio
+    // sink has one output and lists none).
+    bool audio_devices = true;
+    // The desktop launcher runs beside the game and reads the launcher-only settings; false where there is none.
+    bool launcher = true;
+    // The pad the machine is played with (an input::PadKind value: the PS5's DualSense is PlayStation), whose button icons a machine
+    // without a keyboard and mouse shows before any pad has been seen; -1: none of its own (the keyboard's or the Xbox icons then).
+    int own_pad_kind = -1;
+};
+// Known at compile time (safe during static initialisation): a PS5 title is a console (a pad on a TV: no window, keyboard or mouse, HDR
+// when the TV takes it, a sparse controls.ini, a locked 60 or 120 at the refresh the player picks, the switch2 preset, its own fixed
+// tuning, cross as A, the DualSense's button icons); an Android build a phone (30 fps, borderless); anything else a desktop.
+const HostProfile& host_profile();
+// The HDR settings apply: HdrOutput::Always, or WhenDisplayHdr when the display takes HDR, as the platform layer last noted it
+// (host_note_display_hdr; false before it has). Any thread.
+bool host_hdr_output();
+void host_note_display_hdr(bool on);
+
 // The host kernel is Linux: true for the native Linux build and for a Windows build running under Wine on Linux (Proton, SteamOS), false
 // on Windows and macOS. This is the question a default's reason is the kernel, its scheduler or a Mesa driver, because those apply under
 // Proton and natively alike: RADV revalidating every imported userptr BO of a submission, amdgpu faulting the pages of one in, mprotect

@@ -23,6 +23,8 @@ void gauge_register(const char* name, std::function<int64_t()> fn);
 void gauge_unregister(const char* name);
 // Every gauge as (name, value), sorted by name. Callbacks are called with the registry lock held, so they must not register gauges.
 std::vector<std::pair<std::string, int64_t>> gauge_read_all();
+// One gauge by name (its callback alone, under the registry lock): false when no gauge has that name.
+bool gauge_read(const std::string& name, int64_t* value);
 
 // A live-object counter that registers itself on construction (use a namespace-scope or function-local static).
 class GaugeCounter {
@@ -97,6 +99,7 @@ enum HitchPhase : int {
     kHpGameSvc,             // the game's presenting thread: inside system calls (the rest of its time between presents is guest code)
     kHpGameIpc,             //   of it: IPC requests (service calls, file reads)
     kHpGameWait,            //   of it: waits (SleepThread, WaitSynchronization, ArbitrateLock, WaitProcessWideKeyAtomic, WaitForAddress)
+    kHpGameLimiter,         // the game's main thread: the frame limiter's wait at the frame boundary (when the main thread paces, not the present)
     kHpCount
 };
 uint64_t hitch_ticks();                                  // QueryPerformanceCounter

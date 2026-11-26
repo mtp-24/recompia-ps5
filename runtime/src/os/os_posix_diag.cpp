@@ -18,11 +18,19 @@
 #include <sys/sysctl.h>
 #include <sys/user.h>
 #endif
+#if defined(NXRT_PS5)
+#include <sys/types.h>
+#include <sys/umtx.h>              // _umtx_op (nxos_libc_entries)
+
+#include "os_ps5_libkernel.h"      // sceKernelUsleep
+#include "ps5platform/kernel.h"    // sceKernelGetCurrentCpu
+#endif
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 using namespace nxos;
@@ -70,24 +78,22 @@ BOOL QueryThreadCycleTime(HANDLE h, PULONGLONG cycles) {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    if (t->th == pthread_self()) {
-        struct timespec ts;
-        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
-        *cycles = static_cast<ULONGLONG>(ts.tv_sec) * 1000000000ull + static_cast<ULONGLONG>(ts.tv_nsec);
-        return TRUE;
-    }
-    *cycles = t->cpu_ns;   // written when the thread exits; a running thread reports its last known value
+    *cycles = thread_cpu_of(t);
     return TRUE;
 }
 
-BOOL GetThreadTimes(HANDLE, LPFILETIME created, LPFILETIME exited, LPFILETIME kernel_t, LPFILETIME user_t) {
-    struct timespec ts;
-    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
-    const uint64_t cpu = static_cast<uint64_t>(ts.tv_sec) * 10000000ull + static_cast<uint64_t>(ts.tv_nsec) / 100ull;
-    if (created) set_filetime(created, 0);
+// Kernel and user time are not told apart: all of it is user time.
+BOOL GetThreadTimes(HANDLE h, LPFILETIME created, LPFILETIME exited, LPFILETIME kernel_t, LPFILETIME user_t) {
+    ThreadObj* t = (h == reinterpret_cast<HANDLE>(static_cast<intptr_t>(kPseudoThread))) ? self_thread()
+                                                                                        : as<ThreadObj>(h, Kind::Thread);
+    if (!t) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (created) set_filetime(created, t->created_ft);
     if (exited) set_filetime(exited, 0);
     if (kernel_t) set_filetime(kernel_t, 0);
-    if (user_t) set_filetime(user_t, cpu);
+    if (user_t) set_filetime(user_t, thread_cpu_of(t) / 100ull);
     return TRUE;
 }
 
@@ -110,7 +116,12 @@ BOOL GetProcessTimes(HANDLE, LPFILETIME created, LPFILETIME exited, LPFILETIME k
 
 BOOL GetProcessMemoryInfo(HANDLE, PROCESS_MEMORY_COUNTERS* pmc, DWORD) {
     if (!pmc) return FALSE;
-#if defined(__APPLE__)
+#if defined(NXRT_PS5)
+    // A title's limits are the console's pools (nxos_host_pools: direct and flexible memory, page-table units), which the memory guard
+    // watches itself; the kernel keeps no resident-set figure a title can read, so there is no footprint to give.
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return FALSE;
+#elif defined(__APPLE__)
     // phys_footprint is what the OS charges the process (Activity Monitor's "Memory"): resident pages plus compressed and the
     // IOKit/Metal memory the GPU driver holds for it. getrusage's ru_maxrss is a *peak* of resident pages only, so a guard
     // built on it sees neither the current size nor the video memory -- on a 16 GiB host the pools alone are ~5 GiB.
@@ -180,6 +191,9 @@ HANDLE CreateToolhelp32Snapshot(DWORD flags, DWORD) {
     }
     auto* s = new SnapshotObj();
     s->tids.push_back(self_tid());
+    std::lock_guard<std::mutex> lk(known_mu());
+    for (ThreadObj* t : known())
+        if (t->tid != s->tids[0]) s->tids.push_back(t->tid);
     return s;
 }
 
@@ -241,6 +255,9 @@ DWORD GetCurrentProcessorNumber(void) {
     // thread_info(THREAD_BASIC_INFO) carries cpu_usage, not the cpu id; the portable answer is the mach thread's
     // last run-on processor through thread_get_assignment, which needs a thread port. Report 0 (the only CPU group).
     return 0;
+#elif defined(NXRT_PS5)
+    const int cpu = sceKernelGetCurrentCpu();
+    return cpu > 0 ? static_cast<DWORD>(cpu) : 0;
 #else
     const int cpu = sched_getcpu();
     return cpu > 0 ? static_cast<DWORD>(cpu) : 0;
@@ -254,6 +271,41 @@ DWORD GetCurrentProcessorNumberEx(PPROCESSOR_NUMBER out) {
         out->Reserved = 0;
     }
     return GetCurrentProcessorNumber();
+}
+
+namespace {
+// The address an imported function resolved to, read from its GOT slot at run time. Through a volatile: a table of the addresses as
+// constants becomes a data table with an absolute relocation per import, which the console's loader is not given (the title has none).
+template <typename F>
+uint64_t resolved(F* f) {
+    F* volatile p = f;
+    return reinterpret_cast<uint64_t>(p);
+}
+}  // namespace
+
+size_t nxos_libc_entries(NxosLibcEntry* out, size_t cap) {
+    size_t n = 0;
+    const auto add = [&](const char* name, uint64_t addr) {
+        if (n < cap) out[n++] = {name, addr};
+    };
+    add("clock_gettime", resolved(&clock_gettime));
+    add("gettimeofday", resolved(&gettimeofday));
+    add("sched_yield", resolved(&sched_yield));
+    add("nanosleep", resolved(&nanosleep));
+    add("usleep", resolved(&usleep));
+    add("pthread_cond_wait", resolved(&pthread_cond_wait));
+    add("pthread_cond_timedwait", resolved(&pthread_cond_timedwait));
+    add("pthread_cond_signal", resolved(&pthread_cond_signal));
+    add("pthread_cond_broadcast", resolved(&pthread_cond_broadcast));
+    add("pthread_mutex_lock", resolved(&pthread_mutex_lock));
+    add("pthread_mutex_unlock", resolved(&pthread_mutex_unlock));
+    add("read", resolved(&::read));
+    add("write", resolved(&::write));
+#if defined(NXRT_PS5)
+    add("_umtx_op", resolved(&_umtx_op));
+    add("sceKernelUsleep", resolved(&sceKernelUsleep));
+#endif
+    return n;
 }
 
 BOOL SetThreadStackGuarantee(PULONG guarantee) {

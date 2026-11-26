@@ -32,6 +32,7 @@
 #include "nxrt/host_device.h"
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
+#include "nxrt/platform.h"
 #include "nxrt/present_timing.h"
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
@@ -1670,10 +1671,14 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     register_counter_gauges();
     // [nvn] submit_thread: see Gpu::sw. Started before the render thread, so every submission of the run goes through it. auto = on on
     // Linux, where a kernel submission can block the render thread for most of a frame (Steam Deck: 25-41 ms, 26 -> 53 fps with the
-    // worker), off on Windows, where it measured no change.
+    // worker), off on Windows, where it measured no change; also on where the machine asks for it at a refresh this fast or faster
+    // (host_profile().submit_thread_hz: the PS5's 120 Hz output, whose frame has no room for the console's submission cost).
     const std::string st = nxrt::config_get_str("nvn", "submit_thread", "auto");
-    const bool st_on = st == "auto" ? linux_kernel : (st == "on" || st == "1" || st == "true");
-    if (!st_on) NXLOG_I(kTag, "submit_thread off (%s%s)", st.c_str(), st == "auto" ? ", not Linux" : "");
+    const float st_hz = host_profile().submit_thread_hz;
+    const bool fast_refresh = st_hz > 0.f && platform::display_refresh_hz() >= st_hz;
+    const bool st_on = st == "auto" ? (linux_kernel || fast_refresh) : (st == "on" || st == "1" || st == "true");
+    const char* st_why = linux_kernel ? ", Linux" : fast_refresh ? ", fast refresh" : ", not Linux";
+    if (!st_on) NXLOG_I(kTag, "submit_thread off (%s%s)", st.c_str(), st == "auto" ? st_why : "");
     if (st_on) {
         gp->sw = std::make_unique<SubmitWorker>();
         gp->sw->start([] {
@@ -1686,7 +1691,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
                 job();
             });
         }, [] { submit_drain(); });
-        NXLOG_I(kTag, "submit_thread on (%s%s): submissions and presents go to the queue from the nvn-submit thread", st.c_str(), st == "auto" ? ", Linux" : "");
+        NXLOG_I(kTag, "submit_thread on (%s%s): submissions and presents go to the queue from the nvn-submit thread", st.c_str(), st == "auto" ? st_why : "");
     }
     {   // [nvn] one_submit: see Gpu::one_submit. auto = on on Linux with submit_batch = frame and the worker; on | split | off.
         const std::string o = nxrt::config_get_str("nvn", "one_submit", "auto");
@@ -1719,7 +1724,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
 }
 
 const char* const kCounterGauges[] = {"nvn.cnt.draws", "nvn.cnt.passes", "nvn.cnt.pass_breaks", "nvn.cnt.dispatches", "nvn.cnt.clears", "nvn.cnt.copies",
-                                      "nvn.cnt.submits", "nvn.cnt.descriptor_sets"};
+                                      "nvn.cnt.submits", "nvn.cnt.descriptor_sets", "nvn.texture_uploads", "nvn.texture_upload_bytes"};
 
 void register_counter_gauges() {
     auto reg = [](const char* name, std::atomic<uint64_t> Counters::*m) {
@@ -1733,6 +1738,8 @@ void register_counter_gauges() {
     reg("nvn.cnt.copies", &Counters::copies);
     reg("nvn.cnt.submits", &Counters::submits);
     reg("nvn.cnt.descriptor_sets", &Counters::descriptor_sets);
+    reg("nvn.texture_uploads", &Counters::texture_uploads);           // CPU-written texture contents uploaded, and their bytes
+    reg("nvn.texture_upload_bytes", &Counters::texture_upload_bytes);
     // What the hitch log (nxrt/gauge.h) shows for a slow frame: growth of these during the frame, read lock-free on the presenting thread.
     static const bool hitch_registered = [] {
         nxrt::hitch_add_counter("pipelines_created", []() -> uint64_t { Gpu* gp = g; return gp ? gp->ctr.pipelines_created.load(std::memory_order_relaxed) : 0; });

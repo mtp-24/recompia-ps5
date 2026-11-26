@@ -432,6 +432,16 @@ uint64_t alloc_kernel(uint64_t size, uint64_t align) {
     return a;
 }
 
+bool back(uint64_t addr, uint64_t size) {
+#if defined(_WIN32)
+    (void)addr;
+    (void)size;
+    return true;   // Windows backs a committed page at its first access, a system call's included
+#else
+    return nxos_back_range(reinterpret_cast<const void*>(addr), static_cast<size_t>(size));
+#endif
+}
+
 bool is_mapped(uint64_t addr, uint64_t size) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return false;
@@ -720,6 +730,19 @@ bool heap_alias_unmap(uint64_t view_addr) {
 void heap_alias_ranges(std::vector<std::pair<uint64_t, uint64_t>>& out) {
     std::lock_guard lk(g_heap_mu);
     for (const auto& a : g_aliases) out.emplace_back(a.second.offset, a.second.size);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// what the memory census (mem/census.cpp) reads
+
+void alias_views(std::vector<std::pair<uint64_t, uint64_t>>& out) {
+    std::lock_guard lk(g_heap_mu);
+    for (const auto& [addr, al] : g_aliases) out.emplace_back(addr, al.size);
+}
+
+void fixed_regions(std::vector<std::pair<uint64_t, uint64_t>>& out) {
+    std::lock_guard lk(g_fixed_mu);
+    for (const auto& [addr, f] : g_fixed) out.emplace_back(addr, f.size);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

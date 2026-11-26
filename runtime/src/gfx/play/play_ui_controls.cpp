@@ -528,11 +528,12 @@ void controls_page(UiHost& host, const LiveStatus& live, Page& p) {
     prompts_row(live, p);
     ImGui::Spacing();
     if (ImGui::BeginTabBar("controls_tabs")) {
-        if (ImGui::BeginTabItem("Mouse")) {
+        const bool keyboard_mouse = nxrt::host_profile().keyboard_mouse;   // a console is played with a pad only (nxrt/host_device.h)
+        if (keyboard_mouse && ImGui::BeginTabItem("Mouse")) {
             mouse_tab(p);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Keyboard and mouse buttons")) {
+        if (keyboard_mouse && ImGui::BeginTabItem("Keyboard and mouse buttons")) {
             bindings_tab(host, p);
             ImGui::EndTabItem();
         }

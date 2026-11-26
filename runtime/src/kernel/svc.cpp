@@ -25,6 +25,7 @@
 #include "nxrt/module.h"
 #include "poll_wait.h"
 #include "../diag/hle_census.h"
+#include "../diag/thread_cpu.h"
 
 namespace nxrt {
 namespace {
@@ -240,6 +241,7 @@ inline void svc_run(::Ctx* c, uint32_t number, uint64_t pc) {
     if (kernel::KThread* self = kernel::current_thread()) {
         // the starvation line's "last ran on processor": sampled at every 16th SVC of the thread (and its first)
         if ((self->nsvc & 15) == 0) self->last_proc.store(static_cast<int>(GetCurrentProcessorNumber()), std::memory_order_relaxed);
+        if ((self->nsvc & 63) == 0) diag::thread_cpu_publish();   // its CPU time, where the host cannot read it from another thread
         self->nsvc++;                                                                                       // runs of yields (svc_thread.cpp)
     }
     if (auto fn = g_busy_hook.load(std::memory_order_acquire); fn && GetCurrentThreadId() == g_busy_tid.load(std::memory_order_relaxed)) fn();

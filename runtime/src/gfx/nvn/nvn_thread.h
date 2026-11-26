@@ -13,6 +13,9 @@
 
 #if !defined(_WIN32)
 #include <pthread.h>
+#if defined(NXRT_PS5)
+#include <pthread_np.h>   // pthread_set_name_np
+#endif
 
 #include "nx_os.h"   // nxos_install_altstack
 #endif
@@ -64,13 +67,15 @@ public:
         auto* s = new Start{std::move(fn), name};
         pthread_attr_t attr;
         pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, (stack_mb ? stack_mb : 16) << 20);
+        pthread_attr_setstacksize(&attr, nxos_thread_stack_bytes((stack_mb ? stack_mb : 16) << 20));   // capped on the PS5 (nx_os.h)
         const int rc = pthread_create(&th_, &attr, [](void* p) -> void* {
             Start* start = static_cast<Start*>(p);
             nxos_install_altstack();   // a fault on this thread stays reportable when its stack is exhausted
             if (start->name) {
 #if defined(__linux__)
                 pthread_setname_np(pthread_self(), start->name);   // glibc names the calling thread only (15 characters)
+#elif defined(NXRT_PS5)
+                pthread_set_name_np(pthread_self(), start->name);   // FreeBSD's form (<pthread_np.h>)
 #else
                 pthread_setname_np(start->name);
 #endif

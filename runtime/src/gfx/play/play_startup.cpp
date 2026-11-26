@@ -40,7 +40,14 @@ namespace detail {
 std::atomic<const char*> g_quit_why{nullptr};   // play::request_quit's reason; null: not asked
 
 void quit_if_requested() {
-    if (const char* why = g_quit_why.load()) quit_now(why);
+    const char* why = g_quit_why.load();
+    if (!why) return;
+    {   // settings queued by the same action that asked to quit (an in-game Settings commit) are applied at the next frame's start, then saved
+        G& st = g();
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.have_pending) return;
+    }
+    quit_now(why);
 }
 
 // The game's ini and the environment override the settings file for the display extras. A key that is set there ([hdr] mode in the ini, or
@@ -149,6 +156,7 @@ DisplayConfig display() {
     d.present_mode = present_mode_for(st.settings.display);
     d.places_window = split_active();
     d.takes_focus = split::window() <= 1;
+    d.refresh_rate = st.settings.display.refresh_rate;
     return d;
 }
 

@@ -493,7 +493,7 @@ Counts are files that reference the API (of the 80 coupled files).
 | `GetModuleFileNameA/W` | 9, 4 | `_NSGetExecutablePath` |
 | `SetThreadPriority`, `GetThreadPriority` | 9, 3 | `pthread_setschedparam` (best effort) |
 | `VirtualQuery` | 7 | `mach_vm_region` |
-| `AcquireSRWLock*`/`ReleaseSRWLock*` | 5+5+4+4 | `pthread_rwlock_*` |
+| `AcquireSRWLock*`/`ReleaseSRWLock*` | 5+5+4+4 | a lock word that sleeps on `__ulock` / futex (`os_posix_sync.cpp`) |
 | `CoInitializeEx`, `CoUninitialize`, `CoCreateInstance` | 5, 5, 3 | delete (COM is only used by Media Foundation and DXGI) |
 | `CreateThread`, `ResumeThread`, `SuspendThread`, `ExitThread` | 4, 3, 2, 1 | `pthread_create`, no-op, `pthread_kill(SIGSTOP)` if needed, `pthread_exit` |
 | `CreateWaitableTimerExW`, `SetWaitableTimer`, `CancelWaitableTimer` | 4, 3, 1 | `kqueue` `EVFILT_TIMER` or `dispatch_source` |
@@ -503,7 +503,7 @@ Counts are files that reference the API (of the 80 coupled files).
 | `timeBeginPeriod`/`timeEndPeriod` | 3, 1 | no-op (macOS has no timer resolution knob) |
 | `SwitchToThread` | 3 | `sched_yield` |
 | `CreateFileMappingW`, `MapViewOfFile`, `UnmapViewOfFile` | 1, 2, 1 | D7 (`mmap` of one file object at N addresses) |
-| `SleepConditionVariableSRW`, `WakeConditionVariable`, `WakeAllConditionVariable`, `InitializeConditionVariable` | 2, 2, 1, 1 | `pthread_cond_t` |
+| `SleepConditionVariableSRW`, `WakeConditionVariable`, `WakeAllConditionVariable`, `InitializeConditionVariable` | 2, 2, 1, 1 | a wake count that sleeps on `__ulock` / futex |
 | `SetThreadAffinityMask`, `GetCurrentProcessorNumber(Ex)` | 2, 2+1 | `thread_policy_set(THREAD_AFFINITY_POLICY)` hint, else no-op (R3) |
 | `SetProcessInformation`, `SetPriorityClass`, `GetPriorityClass` | 1, 2, 1 | `setpriority` on the process, best effort |
 | `RegGetValueA` | 2 | `sysctl` / `IOKit` (`host_device.cpp`) |

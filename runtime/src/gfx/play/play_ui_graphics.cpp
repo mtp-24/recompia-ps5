@@ -70,19 +70,21 @@ void hdr_group(Page& p) {
     }
     restart_badge();
 
-    const int format = static_cast<int>(h.format);
-    const bool format_open = ImGui::BeginCombo("Format##hdr_format", kHdrFormatNames[format]);
-    tip("The signal sent to the display: HDR10, or scRGB; Auto picks HDR10 when the display offers it and scRGB otherwise.");
-    if (format_open) {
-        for (int i = 0; i < 3; ++i) {
-            if (ImGui::Selectable(kHdrFormatNames[i], i == format) && i != format) {
-                h.format = static_cast<extras::HdrFormat>(i);
-                mark(p);
+    if (nxrt::host_profile().hdr_output == nxrt::HdrOutput::Always) {   // a console's display offers HDR10 alone: no choice of signal
+        const int format = static_cast<int>(h.format);
+        const bool format_open = ImGui::BeginCombo("Format##hdr_format", kHdrFormatNames[format]);
+        tip("The signal sent to the display: HDR10, or scRGB; Auto picks HDR10 when the display offers it and scRGB otherwise.");
+        if (format_open) {
+            for (int i = 0; i < 3; ++i) {
+                if (ImGui::Selectable(kHdrFormatNames[i], i == format) && i != format) {
+                    h.format = static_cast<extras::HdrFormat>(i);
+                    mark(p);
+                }
             }
+            ImGui::EndCombo();
         }
-        ImGui::EndCombo();
+        restart_badge();
     }
-    restart_badge();
 
     if (auto_nits_slider("Peak brightness##hdr_peak", &h.peak_nits, 200, 10000)) mark(p);
     tip("How bright the brightest highlights get, in nits; auto reads the peak brightness the display reports.");
@@ -334,10 +336,11 @@ void color_group(Page& p) {
 }
 
 void graphics_page(Page& p) {
-    hdr_group(p);
-    picture_group(p);
+    if (nxrt::host_hdr_output()) hdr_group(p);   // not where the picture cannot go out in HDR now (nxrt/host_device.h)
+    const bool tunable = !nxrt::host_profile().fixed_tuning;   // the machine's own preset, textures and driver options (nxrt/host_device.h)
+    if (tunable) picture_group(p);
     color_group(p);
-    gpu_group(p);
+    if (tunable) gpu_group(p);
 }
 
 

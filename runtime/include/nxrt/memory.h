@@ -75,6 +75,10 @@ bool decommit(uint64_t addr, uint64_t size);
 bool protect(uint64_t addr, uint64_t size, Prot p);
 uint64_t alloc_kernel(uint64_t size, uint64_t align = kPage);   // committed RW memory from the kernel region (bump allocator)
 bool is_mapped(uint64_t addr, uint64_t size);                // every byte of the range is committed and accessible (VirtualQuery)
+// Backs [addr, addr + size) now where the host backs memory as it is touched (the PS5's [memory] backing = lazy): before the GPU is given
+// it (a GPU read of a page with no backing kills the process there). System calls need no caller: the host's OS layer backs their
+// buffers itself. True where nothing is needed; false when the host could not back it.
+bool back(uint64_t addr, uint64_t size);
 
 // ---- heap section ---------------------------------------------------------------------------------------------------
 // One pagefile-backed section (SEC_RESERVE, nothing is charged until committed) with a primary view at kHeapBase. On Linux
@@ -102,6 +106,10 @@ void* heap_private_view(uint64_t offset, uint64_t size);
 bool heap_private_view_unmap(void* view);
 // (section offset, size) of every alias view made by heap_alias (the write tracker bans those pages, nxrt/write_watch.h).
 void heap_alias_ranges(std::vector<std::pair<uint64_t, uint64_t>>& out);
+
+// ---- for the memory census (mem/census.cpp) ------------------------------------------------------------------------
+void alias_views(std::vector<std::pair<uint64_t, uint64_t>>& out);     // (view address, size) of every heap alias view
+void fixed_regions(std::vector<std::pair<uint64_t, uint64_t>>& out);   // (address, size) of every fixed reservation
 
 // ---- Horizon-style memory map for svcQueryMemory --------------------------------------------------------------------
 enum MemState : uint32_t {

@@ -66,6 +66,9 @@ struct Report {
     std::atomic<uint64_t> frame_n{0};
     std::atomic<uint64_t> ring[kRing] = {};           // (frame << 2) | class
     std::atomic<bool> gpu_timing{false};
+    std::atomic<uint64_t> gpu_all_ns{0};             // every GPU busy time handed in (gpu_busy_total_ns)
+    std::atomic<int (*)()> scene_fn{nullptr};        // set_scene_scale_source
+    std::atomic<float (*)()> refresh_fn{nullptr};    // set_refresh_source
     std::atomic<bool> sample_wanted{false};
     std::atomic<std::string (*)()> settings_fn{nullptr};
     std::atomic<bool> system_logged{false}, ended{false};
@@ -197,11 +200,28 @@ void set_gpu(const GpuFacts& gpu) {
 }
 
 void set_settings_source(std::string (*fn)()) { rep().settings_fn.store(fn, std::memory_order_release); }
+std::string settings_now() {
+    std::string (*fn)() = rep().settings_fn.load(std::memory_order_acquire);
+    return fn ? fn() : std::string();
+}
+uint64_t gpu_busy_total_ns() { return rep().gpu_all_ns.load(std::memory_order_relaxed); }
+bool gpu_timing_on() { return rep().gpu_timing.load(std::memory_order_relaxed); }
+void set_scene_scale_source(int (*fn)()) { rep().scene_fn.store(fn, std::memory_order_release); }
+void set_refresh_source(float (*fn)()) { rep().refresh_fn.store(fn, std::memory_order_release); }
+float refresh_hz_now() {
+    float (*fn)() = rep().refresh_fn.load(std::memory_order_acquire);
+    return fn ? fn() : 0.0f;
+}
+int scene_scale_now() {
+    int (*fn)() = rep().scene_fn.load(std::memory_order_acquire);
+    return fn ? fn() : 100;
+}
 void set_gpu_timing(bool on) { rep().gpu_timing.store(on && enabled(), std::memory_order_relaxed); }
 uint64_t frame_index() { return rep().frame_n.load(std::memory_order_relaxed); }
 
 void note_gpu_busy(uint64_t tag, uint64_t ns) {
     Report& r = rep();
+    r.gpu_all_ns.fetch_add(ns, std::memory_order_relaxed);
     const uint64_t frame = tag + 1;                  // recorded after frame `tag` was counted: presented as the next one
     const uint64_t e = r.ring[frame % kRing].load(std::memory_order_relaxed);
     if ((e >> 2) == frame && (e & 3) == kFree) r.c.gpu_free_ns.fetch_add(ns, std::memory_order_relaxed);

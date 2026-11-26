@@ -10,6 +10,9 @@
 
 #include <pthread.h>
 #include <time.h>
+#if defined(NXRT_PS5)
+#include "os_ps5_libkernel.h"   // sceKernelConvertUtcToLocaltime
+#endif
 
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
@@ -89,7 +92,7 @@ void GetLocalTime(LPSYSTEMTIME st) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     struct tm t{};
-    localtime_r(&ts.tv_sec, &t);
+    nxos_localtime(ts.tv_sec, &t);
     fill_systemtime(st, t);
     st->wMilliseconds = static_cast<WORD>(ts.tv_nsec / 1000000);
 }
@@ -139,7 +142,7 @@ BOOL FileTimeToLocalFileTime(const FILETIME* ft, LPFILETIME local) {
     const uint64_t v = (static_cast<uint64_t>(ft->dwHighDateTime) << 32) | ft->dwLowDateTime;
     const time_t secs = static_cast<time_t>((v - 11644473600ull * 10000000ull) / 10000000ull);
     struct tm t{};
-    localtime_r(&secs, &t);
+    nxos_localtime(secs, &t);
     set_filetime(local, 11644473600ull * 10000000ull + static_cast<uint64_t>(timegm(&t)) * 10000000ull +
                             (v - 11644473600ull * 10000000ull) % 10000000ull);
     return TRUE;
@@ -148,13 +151,13 @@ BOOL FileTimeToLocalFileTime(const FILETIME* ft, LPFILETIME local) {
 BOOL LocalFileTimeToFileTime(const FILETIME* ft, LPFILETIME utc) {
     if (!ft || !utc) return FALSE;
     const uint64_t v = (static_cast<uint64_t>(ft->dwHighDateTime) << 32) | ft->dwLowDateTime;
-    const time_t secs = static_cast<time_t>((v - 11644473600ull * 10000000ull) / 10000000ull);
-    struct tm t{};
-    gmtime_r(&secs, &t);
-    const time_t utc_secs = timegm(&t);
-    struct tm local{};
-    localtime_r(&utc_secs, &local);
-    set_filetime(utc, 11644473600ull * 10000000ull + static_cast<uint64_t>(timegm(&local)) * 10000000ull +
+    const int64_t local = static_cast<int64_t>((v - 11644473600ull * 10000000ull) / 10000000ull);
+    // The offset at the UTC instant the local time names: guess with the offset at `local`, then take the offset there.
+    int32_t off = 0;
+    bool dst = false;
+    if (!nxos_local_offset(local, &off, &dst)) off = 0;
+    if (!nxos_local_offset(local - off, &off, &dst)) off = 0;
+    set_filetime(utc, 11644473600ull * 10000000ull + static_cast<uint64_t>(local - off) * 10000000ull +
                           (v - 11644473600ull * 10000000ull) % 10000000ull);
     return TRUE;
 }
@@ -275,6 +278,40 @@ BOOL CancelWaitableTimer(HANDLE h) {
     pthread_cond_broadcast(&t->cv);
     pthread_mutex_unlock(&t->mu);
     return TRUE;
+}
+
+bool nxos_local_offset(int64_t utc, int32_t* offset_s, bool* dst) {
+#if defined(NXRT_PS5)
+    time_t local = 0;
+    SceKernelTimesec zone{};
+    int32_t dst_amount = 0;
+    if (sceKernelConvertUtcToLocaltime(static_cast<time_t>(utc), &local, &zone, &dst_amount) != 0) return false;
+    *offset_s = static_cast<int32_t>(static_cast<int64_t>(local) - utc);
+    *dst = zone.dst_now != 0;
+    return true;
+#else
+    const time_t tt = static_cast<time_t>(utc);
+    struct tm tm{};
+    if (!localtime_r(&tt, &tm)) return false;
+    *offset_s = static_cast<int32_t>(tm.tm_gmtoff);
+    *dst = tm.tm_isdst > 0;
+    return true;
+#endif
+}
+
+bool nxos_localtime(time_t utc, struct tm* out) {
+#if defined(NXRT_PS5)
+    int32_t off = 0;
+    bool dst = false;
+    if (!nxos_local_offset(static_cast<int64_t>(utc), &off, &dst)) return localtime_r(&utc, out) != nullptr;
+    const time_t shifted = utc + off;
+    if (!gmtime_r(&shifted, out)) return false;
+    out->tm_isdst = dst ? 1 : 0;
+    out->tm_gmtoff = off;   // tm_zone stays gmtime_r's "UTC": nothing here prints %Z
+    return true;
+#else
+    return localtime_r(&utc, out) != nullptr;
+#endif
 }
 
 #endif  // !_WIN32

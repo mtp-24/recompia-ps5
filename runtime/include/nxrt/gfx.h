@@ -368,8 +368,9 @@ public:
     bool headless() const;
 
     // Screenshot: the image of the next frame that ends after this call is read back and written as a PNG (RGBA8, opaque).
-    // The frame waits for the copy, so the file exists when end_frame returns. capture_next_frame returns the pixels instead
-    // (tightly packed RGBA8 rows) into *out, filled when end_frame of that frame returns.
+    // The frame waits for the copy; the PNG (and an HDR frame's conversion to SDR) is done on a worker afterwards, so the file
+    // exists only once wait_screenshot_writes returns. capture_next_frame returns the pixels instead (tightly packed RGBA8 rows)
+    // into *out, filled when end_frame of that frame returns.
     // bare: the overlay leaves its own menus out of this capture (capture_bare).
     // One capture at a time, any thread: false (nothing changed) while an earlier request has not been taken yet.
     bool request_screenshot(const std::string& png_path, bool bare = false);
@@ -393,6 +394,9 @@ bool save_png_rgba(const std::string& path, const uint8_t* rgba, uint32_t w, uin
 bool load_png_rgba(const std::string& path, std::vector<uint8_t>* rgba, uint32_t* w, uint32_t* h);
 // Waits (at most 15 s) for the screenshot files the renderer still writes on a worker.
 void wait_screenshot_writes();
+// Waits (at most 15 s) until no HDR screenshot is converting on its worker (request_screenshot refuses meanwhile). For a caller on the render thread that
+// must get every frame it asks for ([nvn] shot_frames): it holds that frame until the earlier one's conversion is done.
+void wait_hdr_screenshot_conversion();
 struct ImageDiff {
     uint32_t width = 0, height = 0;
     bool same_size = false;

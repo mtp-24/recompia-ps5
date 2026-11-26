@@ -53,26 +53,41 @@ struct FnCacheEntry {
 constexpr size_t kFnCache = 1024;
 thread_local FnCacheEntry t_fn_cache[kFnCache];
 thread_local uint32_t t_fn_epoch = 0;
-// Phones (facts::kPhone): the same cache, found from the guest context instead of a thread_local. The runtime is a dlopened library
-// there, so every thread_local access is a call of the dynamic linker's TLSDESC resolver: two per indirect call, 2.7 % of all the
-// game's CPU time outdoors on a Tensor G2 (Mali-G710). A context claims a slot (hash of its address) the first time it makes an indirect call and
-// keeps it; a context used by one thread at a time (a guest thread's, a host temporary on a stack) is the only one that touches it. A
-// context whose slot another one holds uses the thread_local cache as before. 1024 slots of 16 KiB (16 MiB of .bss): pages are
-// touched only by the slots in use (a few dozen guest threads and the host's temporary contexts), and many slots keep collisions rare.
+// Where a thread_local access is a call (facts::kThreadLocalsSlow): the same cache, found from the guest context instead of a
+// thread_local. On a phone the runtime is a dlopened library, so every thread_local access is a call of the dynamic linker's TLSDESC
+// resolver: two per indirect call, 2.7 % of all the game's CPU time outdoors on a Tensor G2 (Mali-G710). On the PS5 each is a call of
+// __emutls_get_address (emulated TLS): the hit path took 3.1 ns against 1.5 ns from the context. A context claims a slot (hash of its
+// address) the first time it makes an indirect call and keeps it until dispatch_ctx_release (a guest thread's, when the thread exits);
+// a context used by one thread at a time (a guest thread's, a host temporary on a stack) is the only one that touches it. A context
+// whose slot another one holds uses the thread_local cache as before. The entries are not the context's own (guest address -> lifted
+// function, valid while the slot's epoch is g_fn_epoch), so the next owner of a released slot keeps them: a context made later at the
+// same address reads only what is still true.
+// 1024 slots of 16 KiB (16 MiB of .bss): pages are touched only by the slots in use (a few dozen guest threads and the host's temporary
+// contexts), and many slots keep collisions rare.
 struct alignas(64) CtxCache {
     std::atomic<const ::Ctx*> owner{nullptr};
     uint32_t epoch = 0;
     FnCacheEntry e[kFnCache]{};
 };
 constexpr size_t kCtxCaches = 1024;   // the top 10 bits of the hash below pick one
-template <bool kOn = facts::kPhone>   // a template: a build without the fact emits neither the function nor its slots
-CtxCache* ctx_cache(const ::Ctx* c) {
+template <bool kOn = facts::kThreadLocalsSlow>   // a template: a build without the fact emits neither the functions nor the slots
+[[gnu::always_inline]] inline CtxCache& ctx_cache_slot(const ::Ctx* c) {
     constinit static CtxCache slots[kCtxCaches];   // zero: in .bss
-    CtxCache& s = slots[(reinterpret_cast<uintptr_t>(c) * 0x9E3779B97F4A7C15ull) >> 54];
+    return slots[(reinterpret_cast<uintptr_t>(c) * 0x9E3779B97F4A7C15ull) >> 54];
+}
+template <bool kOn = facts::kThreadLocalsSlow>
+CtxCache* ctx_cache(const ::Ctx* c) {
+    CtxCache& s = ctx_cache_slot(c);
     const ::Ctx* o = s.owner.load(std::memory_order_relaxed);
     if (o == c) return &s;
-    if (o == nullptr && s.owner.compare_exchange_strong(o, c, std::memory_order_relaxed)) return &s;
+    // acquire: a released slot's entries were written by the thread that released it (dispatch_ctx_release, release)
+    if (o == nullptr && s.owner.compare_exchange_strong(o, c, std::memory_order_acquire, std::memory_order_relaxed)) return &s;
     return nullptr;
+}
+template <bool kOn = facts::kThreadLocalsSlow>
+void ctx_cache_release(const ::Ctx* c) {
+    const ::Ctx* o = c;   // only a slot this context holds: one another context holds stays with it
+    ctx_cache_slot(c).owner.compare_exchange_strong(o, nullptr, std::memory_order_release, std::memory_order_relaxed);
 }
 std::vector<std::unique_ptr<Table>> g_all_tables;   // owns current + retired tables
 std::atomic<size_t> g_fn_count{0};
@@ -367,8 +382,8 @@ void call_thunk(::Ctx* c, Thunk& t) {
 }  // namespace
 
 namespace {
-// Phones: a miss in the context's cache (out of line, so that a hit needs no stack frame and ends in a tail call).
-template <bool kOn = facts::kPhone>
+// A miss in the context's cache (facts::kThreadLocalsSlow), out of line so that a hit needs no stack frame and ends in a tail call.
+template <bool kOn = facts::kThreadLocalsSlow>
 [[gnu::noinline]] void dispatch_miss(::Ctx* c, uint64_t addr, CtxCache* cc) {
     const uint32_t ep = g_fn_epoch.load(std::memory_order_acquire);
     if (cc->epoch != ep) {
@@ -388,7 +403,7 @@ template <bool kOn = facts::kPhone>
 void dispatch_call(::Ctx* c, uint64_t addr) {
     // HLE thunks live in their own address range, away from every lifted function: no hash lookup for them
     const bool in_hle_range = addr - mem::kHleBase < mem::kHleSize;
-    if constexpr (facts::kPhone) {
+    if constexpr (facts::kThreadLocalsSlow) {
         if (!in_hle_range)
             if (CtxCache* cc = ctx_cache(c)) {
                 const FnCacheEntry& e = cc->e[((addr >> 2) ^ (addr >> 12)) & (kFnCache - 1)];
@@ -425,6 +440,10 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
         return call_thunk(c, *g_thunks[i]);
     }
     trap("indirect call to an address that is not a known function", addr);
+}
+
+void dispatch_ctx_release(const ::Ctx* c) {
+    if constexpr (facts::kThreadLocalsSlow) ctx_cache_release(c);
 }
 
 }  // namespace nxrt

@@ -3,7 +3,8 @@
   "sections": [
     {"name": "meta", "keys": [
         {"key": "defaults_rev", "type": "int", "default": "6", "min": 0, "max": 1000, "doc": "The factory-defaults revision the file was written with (the game writes it; a file without it counts as 0). An older file gets the newer factory bindings and values at the next start."},
-        {"key": "display_rev", "type": "int", "default": "0", "min": 0, "max": 1000, "doc": "The display-defaults revision the file was written with (the game writes it; a file without it counts as 0). macOS turns vsync on for an older file."}
+        {"key": "display_rev", "type": "int", "default": "0", "min": 0, "max": 1000, "doc": "The display-defaults revision the file was written with (the game writes it; a file without it counts as 0). macOS turns vsync on for a file below 1; no other machine changes it."},
+        {"key": "tuning_rev", "type": "int", "default": "0", "min": 0, "max": 1000, "doc": "The revision of the keys a machine with fixed tuning sets itself (the game writes it; a file without it counts as 0). The PS5 puts them (frame rate, vsync, resolution, upscaling, latency, the Graphics tab's) back to its factory values for a file below 1; every other machine writes 0, so a file carried back to the console is reset again."}
     ]},
     {"name": "mouse", "keys": [
         {"key": "yaw", "type": "real", "default": "0.000767945", "doc": "Horizontal mouse sensitivity in radians per count."},
@@ -45,7 +46,7 @@
         {"key": "window_mode", "type": "choice", "default": "windowed", "choices": ["windowed", "borderless", "exclusive"], "doc": "Exclusive falls back to borderless when the display refuses it. Alt+Enter and the F1 page switch modes while playing."},
         {"key": "vsync", "type": "bool", "default": "0", "doc": "0: no forced vsync (immediate or mailbox presents, VRR friendly) with the frame limit."},
         {"key": "fps_limit", "type": "int", "default": "auto", "min": 0, "max": 1000, "auto": "auto", "aliases": ["fps_cap"], "doc": "Frame limit: 0 = unlimited, auto = the display's refresh rate. With vsync on, a limit applies only below the refresh rate."},
-        {"key": "fps_snap", "type": "choice", "default": "auto", "choices": ["auto", "true", "false"], "overridden_by": {"ini": "display.fps_snap", "env": "NXRT_DISPLAY_FPS_SNAP"}, "doc": "With vsync on, a frame limit below the refresh rate snaps to a divisor of it. auto: on a detected Steam Deck only."},
+        {"key": "fps_snap", "type": "choice", "default": "auto", "choices": ["auto", "true", "false"], "overridden_by": {"ini": "display.fps_snap", "env": "NXRT_DISPLAY_FPS_SNAP"}, "doc": "With vsync on, a frame limit below the refresh rate snaps to a divisor of it. auto: on a detected Steam Deck, a phone or a PS5."},
         {"key": "width", "type": "int", "default": "1280", "min": 320, "max": 16384, "doc": "Windowed client width, remembered."},
         {"key": "height", "type": "int", "default": "720", "min": 320, "max": 16384, "doc": "Windowed client height, remembered."},
         {"key": "keep_aspect", "type": "bool", "default": "1", "doc": "Letterbox instead of stretching."},
@@ -67,7 +68,8 @@
         {"key": "shader_prewarm", "type": "bool", "default": "1", "overridden_by": {"ini": "nvn.prewarm", "env": "NXRT_NVN_PREWARM"}, "doc": "Build the pipelines recorded by earlier runs ahead of the draws. Next start."},
         {"key": "uniform_snapshot", "type": "choice", "default": "auto", "choices": ["auto", "on", "off"], "overridden_by": {"ini": "nvn.uniform_snapshot", "env": "NXRT_NVN_UNIFORM_SNAPSHOT"}, "doc": "Shader constants read from video memory: auto (discrete GPUs with under 7 GiB of video memory or without resizable BAR), on or off. Next start."},
         {"key": "astc_quality", "type": "choice", "default": "high", "choices": ["fast", "high", "uncompressed"], "overridden_by": {"ini": "gfx.astc_quality", "env": "NXRT_GFX_ASTC_QUALITY"}, "doc": "ASTC texture quality on this GPU (uncompressed: RGBA8, lots of video memory). Next start."},
-        {"key": "monitor", "type": "int", "default": "auto", "min": 0, "max": 32, "auto": "auto", "doc": "The display the window lives on, 1 = the first; auto = wherever the window opens."}
+        {"key": "monitor", "type": "int", "default": "auto", "min": 0, "max": 32, "auto": "auto", "doc": "The display the window lives on, 1 = the first; auto = wherever the window opens."},
+        {"key": "refresh_rate", "type": "int", "default": "60", "choices": ["60", "120"], "doc": "The PS5: the TV's refresh rate in Hz; 120 where the TV takes it, else 60. Elsewhere the display's own applies. Next start."}
     ]},
     {"name": "audio", "keys": [
         {"key": "volume", "type": "real", "default": "1", "min": 0, "max": 1, "overridden_by": {"ini": "audio.volume", "env": "NXRT_AUDIO_VOLUME"}, "doc": "Master gain, applied live."},

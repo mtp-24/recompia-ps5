@@ -77,8 +77,8 @@ static inline double f3d(int op, double acc, double a, double b, uint64_t *mask,
     return 0;
 }
 
-/* Floating-point "three same": n elements, upper part of the destination cleared. */
-static inline void v_f3v(V128 *d, const V128 *pn, const V128 *pm, int op, int dbl, int n) {
+/* Floating-point "three same": n elements, upper part of the destination cleared. The exact path: every op, lane by lane. */
+static inline void v_f3v_exact(V128 *d, const V128 *pn, const V128 *pm, int op, int dbl, int n) {
     V128 a = *pn, b = *pm, acc = *d, r;
     r.d[0] = 0; r.d[1] = 0;
     if (op == F_ADDP) {
@@ -105,11 +105,192 @@ static inline void v_f3v(V128 *d, const V128 *pn, const V128 *pm, int op, int db
     *d = r;
 }
 /* Same, with the second operand taken from one element of vm. */
-static inline void v_f3e(V128 *d, const V128 *pn, const V128 *pm, int idx, int op, int dbl, int n) {
+static inline void v_f3e_exact(V128 *d, const V128 *pn, const V128 *pm, int idx, int op, int dbl, int n) {
     V128 b;
     for (int i = 0; i < 4; i++) { if (dbl) b.df[i & 1] = pm->df[idx]; else b.f[i] = pm->f[idx]; }
-    v_f3v(d, pn, &b, op, dbl, n);
+    v_f3v_exact(d, pn, &b, op, dbl, n);
 }
+
+/* v_f3v / v_f3e: the whole operation as one host vector operation (clang vector extensions, any host), and the exact path above out
+ * of line only when an active lane is NaN, the one case where the two can differ: add, subtract, multiply, divide and fused
+ * multiply-add give the IEEE result on every host, which is what fp_add32 & co. return whenever it is not NaN, and the result is
+ * NaN whenever an operand is, so a result without NaN is exact. MAX / MIN (and the NM forms) are a compare and select with +0 > -0,
+ * checked on the operands (a select can drop a NaN). The compares are exact as they are. The fused ops (MLA, MLS, RECPS, RSQRTS)
+ * only where the fused step is one host instruction (x86-64 built for FMA, AArch64); elsewhere fmaf is a library call and the exact
+ * lane loop stays, as it does for the one-lane FADDP. RECPS / RSQRTS: their inf * 0 cases give NaN in the fused step, and RSQRTS
+ * takes the exact path for an operand a below 2 * FLT_MIN (fp_rsqrts32's other forms). Why: clang -O1 does not unroll the exact
+ * path's lane loop, so every op went through a stack temporary lane by lane (a game's culling loop: ~107 -> ~34 Zen 2 cycles per
+ * pass by llvm-mca), and the NaN rules stay out of line so they do not make every use big (as fp_fma32_nan in fpexact.h). */
+#if defined(__clang__) && defined(__has_builtin)
+#define NX_VFAST 1
+#if __has_builtin(__builtin_elementwise_fma) && (defined(__FMA__) || defined(__aarch64__))
+#define NX_VFAST_FMA 1
+#endif
+#endif
+
+#ifdef NX_VFAST
+/* Any lane of a mask set: one movmsk / umaxv with the reduce builtin, else an OR of the lanes. */
+#if __has_builtin(__builtin_reduce_or)
+#define NX_VANY(m) (__builtin_reduce_or(m) != 0)
+#else
+#define NX_VANY(m) ((sizeof(m) == 16 && sizeof((m)[0]) == 4) ? ((m)[0] | (m)[1] | (m)[2] | (m)[3]) != 0 : ((m)[0] | (m)[1]) != 0)
+#endif
+typedef float nx_vf4 __attribute__((vector_size(16)));
+typedef double nx_vd2 __attribute__((vector_size(16)));
+typedef int nx_vi4 __attribute__((vector_size(16)));
+typedef long long nx_vl2 __attribute__((vector_size(16)));
+
+/* The operands by value: a caller's registers kept in locals (nxrecomp/locals.py) do not have their address taken by an out of
+ * line call, which would keep them in memory in the whole function. */
+static __attribute__((noinline, cold)) V128 v_f3v_nan(V128 d, V128 a, V128 b, int op, int dbl, int n) {
+    v_f3v_exact(&d, &a, &b, op, dbl, n);
+    return d;
+}
+static __attribute__((noinline, cold)) V128 v_f3e_nan(V128 d, V128 a, V128 b, int idx, int op, int dbl, int n) {
+    v_f3e_exact(&d, &a, &b, idx, op, dbl, n);
+    return d;
+}
+
+/* One op on the lanes. Returns 1 with the result in *out (lanes from n up cleared), 2 when an active lane is NaN (the exact path
+ * decides), 0 for an op without a fast form. acc is the destination's old value (MLA / MLS). */
+static inline __attribute__((always_inline)) int v_fast32(nx_vi4 *out, nx_vf4 a, nx_vf4 b, nx_vf4 acc, int op, int n) {
+    const nx_vi4 lm = n == 4 ? (nx_vi4){-1, -1, -1, -1} : n == 2 ? (nx_vi4){-1, -1, 0, 0} : (nx_vi4){-1, 0, 0, 0};
+    nx_vf4 r;
+    nx_vi4 bad;
+    (void)acc;
+    if (n != 4) {   /* inactive lanes may hold anything (integers, denormals): zeroed, the op takes no slow assist on them */
+        a = (nx_vf4)((nx_vi4)a & lm);
+        b = (nx_vf4)((nx_vi4)b & lm);
+        acc = (nx_vf4)((nx_vi4)acc & lm);
+    }
+    switch (op) {
+    case F_ADD: r = a + b; break;
+    case F_SUB: r = a - b; break;
+    case F_MUL: r = a * b; break;
+    case F_DIV: r = a / b; break;
+#ifdef NX_VFAST_FMA
+    case F_MLA: r = __builtin_elementwise_fma(a, b, acc); break;
+    case F_MLS: r = __builtin_elementwise_fma(-a, b, acc); break;
+    case F_RECPS: r = __builtin_elementwise_fma(-a, b, (nx_vf4){2.0f, 2.0f, 2.0f, 2.0f}); break;   /* inf * 0 gives NaN here */
+    case F_RSQRTS: {   /* fp_rsqrts32's common case, |a| >= 2 * FLT_MIN: fma(-a * 0.5, b, 1.5); the others take the exact path */
+        const nx_vf4 tiny = {2.0f * 1.17549435e-38f, 2.0f * 1.17549435e-38f, 2.0f * 1.17549435e-38f, 2.0f * 1.17549435e-38f};
+        bad = ~((nx_vf4)((nx_vi4)a & 0x7fffffff) >= tiny) & lm;
+        if (NX_VANY(bad)) return 2;
+        r = __builtin_elementwise_fma(-a * 0.5f, b, (nx_vf4){1.5f, 1.5f, 1.5f, 1.5f});
+        break;
+    }
+#endif
+    case F_ABD: r = a - b; break;
+    case F_ADDP:
+        if (n == 1) return 0;
+        r = n == 4 ? __builtin_shufflevector(a, b, 0, 2, 4, 6) + __builtin_shufflevector(a, b, 1, 3, 5, 7)
+                   : __builtin_shufflevector(a, b, 0, 4, 2, 6) + __builtin_shufflevector(a, b, 1, 5, 3, 7);
+        break;
+    case F_CMEQ: *out = (a == b) & lm; return 1;
+    case F_CMGE: *out = (a >= b) & lm; return 1;
+    case F_CMGT: *out = (a > b) & lm; return 1;
+    case F_MAX: case F_MIN: case F_MAXNM: case F_MINNM: {
+        bad = ((a != a) | (b != b)) & lm;
+        if (NX_VANY(bad)) return 2;
+        const nx_vi4 A = (nx_vi4)a, B = (nx_vi4)b, gt = a > b, lt = a < b, eq = ~(gt | lt);
+        const int mn = op == F_MIN || op == F_MINNM;
+        *out = (((mn ? lt : gt) & A) | ((mn ? gt : lt) & B) | (eq & (mn ? (A | B) : (A & B)))) & lm;
+        return 1;
+    }
+    default: return 0;
+    }
+    bad = (r != r) & lm;
+    if (NX_VANY(bad)) return 2;
+    *out = (nx_vi4)r & lm;
+    if (op == F_ABD) *out &= (nx_vi4){0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff};
+    return 1;
+}
+static inline __attribute__((always_inline)) int v_fast64(nx_vl2 *out, nx_vd2 a, nx_vd2 b, nx_vd2 acc, int op, int n) {
+    const nx_vl2 lm = n == 2 ? (nx_vl2){-1, -1} : (nx_vl2){-1, 0};
+    nx_vd2 r;
+    nx_vl2 bad;
+    (void)acc;
+    if (n != 2 && op != F_ADDP) {   /* the inactive lane zeroed, as in v_fast32 (not FADDP: its pair is lanes 0 and 1) */
+        a = (nx_vd2)((nx_vl2)a & lm);
+        b = (nx_vd2)((nx_vl2)b & lm);
+        acc = (nx_vd2)((nx_vl2)acc & lm);
+    }
+    switch (op) {
+    case F_ADD: r = a + b; break;
+    case F_SUB: r = a - b; break;
+    case F_MUL: r = a * b; break;
+    case F_DIV: r = a / b; break;
+#ifdef NX_VFAST_FMA
+    case F_MLA: r = __builtin_elementwise_fma(a, b, acc); break;
+    case F_MLS: r = __builtin_elementwise_fma(-a, b, acc); break;
+    case F_RECPS: r = __builtin_elementwise_fma(-a, b, (nx_vd2){2.0, 2.0}); break;
+    case F_RSQRTS: {
+        const nx_vd2 tiny = {2.0 * 2.2250738585072014e-308, 2.0 * 2.2250738585072014e-308};
+        bad = ~((nx_vd2)((nx_vl2)a & 0x7fffffffffffffffll) >= tiny) & lm;
+        if (NX_VANY(bad)) return 2;
+        r = __builtin_elementwise_fma(-a * 0.5, b, (nx_vd2){1.5, 1.5});
+        break;
+    }
+#endif
+    case F_ABD: r = a - b; break;
+    case F_ADDP: r = __builtin_shufflevector(a, b, 0, 2) + __builtin_shufflevector(a, b, 1, 3); break;
+    case F_CMEQ: *out = (a == b) & lm; return 1;
+    case F_CMGE: *out = (a >= b) & lm; return 1;
+    case F_CMGT: *out = (a > b) & lm; return 1;
+    case F_MAX: case F_MIN: case F_MAXNM: case F_MINNM: {
+        bad = ((a != a) | (b != b)) & lm;
+        if (NX_VANY(bad)) return 2;
+        const nx_vl2 A = (nx_vl2)a, B = (nx_vl2)b, gt = a > b, lt = a < b, eq = ~(gt | lt);
+        const int mn = op == F_MIN || op == F_MINNM;
+        *out = (((mn ? lt : gt) & A) | ((mn ? gt : lt) & B) | (eq & (mn ? (A | B) : (A & B)))) & lm;
+        return 1;
+    }
+    default: return 0;
+    }
+    bad = (r != r) & lm;
+    if (NX_VANY(bad)) return 2;
+    *out = (nx_vl2)r & lm;
+    if (op == F_ABD) *out &= (nx_vl2){0x7fffffffffffffffll, 0x7fffffffffffffffll};
+    return 1;
+}
+/* The operands as vectors (memcpy: a V128 in memory is one 16-byte load), the result into *d only on the fast path, so the
+ * exact path still sees the old *d, *pn and *pm when the destination is also an operand. */
+static inline __attribute__((always_inline)) int v_fast(V128 *d, const V128 *pn, nx_vf4 bf, nx_vd2 bd, int op, int dbl, int n) {
+    int k;
+    if (dbl) {
+        nx_vd2 a, acc; nx_vl2 r;
+        memcpy(&a, pn, 16); memcpy(&acc, d, 16);
+        k = v_fast64(&r, a, bd, acc, op, n);
+        if (k == 1) memcpy(d, &r, 16);
+    } else {
+        nx_vf4 a, acc; nx_vi4 r;
+        memcpy(&a, pn, 16); memcpy(&acc, d, 16);
+        k = v_fast32(&r, a, bf, acc, op, n);
+        if (k == 1) memcpy(d, &r, 16);
+    }
+    return k;
+}
+static inline __attribute__((always_inline)) void v_f3v(V128 *d, const V128 *pn, const V128 *pm, int op, int dbl, int n) {
+    nx_vf4 bf; nx_vd2 bd;
+    memcpy(&bf, pm, 16); memcpy(&bd, pm, 16);
+    int k = v_fast(d, pn, bf, bd, op, dbl, n);
+    if (k == 2) *d = v_f3v_nan(*d, *pn, *pm, op, dbl, n);
+    else if (k == 0) v_f3v_exact(d, pn, pm, op, dbl, n);
+}
+static inline __attribute__((always_inline)) void v_f3e(V128 *d, const V128 *pn, const V128 *pm, int idx, int op, int dbl, int n) {
+    nx_vf4 bf = {0, 0, 0, 0}; nx_vd2 bd = {0, 0};
+    if (dbl) { double x = pm->df[idx]; bd = (nx_vd2){x, x}; }
+    else { float x = pm->f[idx]; bf = (nx_vf4){x, x, x, x}; }
+    int k = v_fast(d, pn, bf, bd, op, dbl, n);
+    if (k == 2) *d = v_f3e_nan(*d, *pn, *pm, idx, op, dbl, n);
+    else if (k == 0) v_f3e_exact(d, pn, pm, idx, op, dbl, n);
+}
+#else
+static inline void v_f3v(V128 *d, const V128 *pn, const V128 *pm, int op, int dbl, int n) { v_f3v_exact(d, pn, pm, op, dbl, n); }
+static inline void v_f3e(V128 *d, const V128 *pn, const V128 *pm, int idx, int op, int dbl, int n) {
+    v_f3e_exact(d, pn, pm, idx, op, dbl, n);
+}
+#endif
 
 enum { F1_ABS, F1_NEG, F1_SQRT, F1_RSQRTE, F1_RECPE, F1_SCVTF, F1_UCVTF, F1_CVTZS, F1_CVTZU,
        F1_CMEQ0, F1_CMGT0, F1_CMGE0, F1_CMLT0, F1_CMLE0 };
@@ -387,6 +568,46 @@ static inline void v_stn(Ctx *c, uint64_t a, int rt, int n, int sz, int q) {
     for (int i = 0; i < count; i++)
         for (int k = 0; k < n; k++) {
             uint64_t v = vget(&c->v[(rt + k) & 31], sz, i);
+            memcpy((void *)(uintptr_t)(a + (uint64_t)((i * n + k) * es)), &v, (size_t)es);
+        }
+}
+
+/* v_tbl, v_ldn and v_stn on registers kept in locals of the lifted function (nxrecomp/locals.py with vec_locals): the same
+ * results, with the registers passed by address instead of indexed in the Ctx (t0..t3, d0..d3, s0..s3: the len / n
+ * consecutive registers; the unused ones are null). TBL / TBX read every operand before writing *d, as v_tbl does. */
+static inline void v_tbl_p(V128 *d, const V128 *t0, const V128 *t1, const V128 *t2, const V128 *t3, int len, const V128 *pm,
+                           int q, int tbx) {
+    uint8_t table[64];
+    const V128 *t[4] = {t0, t1, t2, t3};
+    for (int i = 0; i < len; i++) memcpy(table + 16 * i, t[i]->b, 16);
+    V128 idx = *pm, r = *d;
+    int n = q ? 16 : 8;
+    for (int i = 0; i < n; i++) {
+        if (idx.b[i] < 16 * len) r.b[i] = table[idx.b[i]];
+        else if (!tbx) r.b[i] = 0;
+    }
+    if (!q) r.d[1] = 0;
+    *d = r;
+}
+static inline void v_ldn_p(uint64_t a, V128 *d0, V128 *d1, V128 *d2, V128 *d3, int n, int sz, int q) {
+    int count = (q ? 16 : 8) >> sz, es = 1 << sz;
+    V128 *d[4] = {d0, d1, d2, d3};
+    V128 r[4];
+    for (int k = 0; k < n; k++) { r[k].d[0] = 0; r[k].d[1] = 0; }
+    for (int i = 0; i < count; i++)
+        for (int k = 0; k < n; k++) {
+            uint64_t v = 0;
+            memcpy(&v, (void *)(uintptr_t)(a + (uint64_t)((i * n + k) * es)), (size_t)es);
+            vset(&r[k], sz, i, v);
+        }
+    for (int k = 0; k < n; k++) *d[k] = r[k];
+}
+static inline void v_stn_p(uint64_t a, const V128 *s0, const V128 *s1, const V128 *s2, const V128 *s3, int n, int sz, int q) {
+    int count = (q ? 16 : 8) >> sz, es = 1 << sz;
+    const V128 *s[4] = {s0, s1, s2, s3};
+    for (int i = 0; i < count; i++)
+        for (int k = 0; k < n; k++) {
+            uint64_t v = vget(s[k], sz, i);
             memcpy((void *)(uintptr_t)(a + (uint64_t)((i * n + k) * es)), &v, (size_t)es);
         }
 }

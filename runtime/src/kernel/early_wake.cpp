@@ -6,13 +6,8 @@
 #include <atomic>
 #include <string>
 
-#if !defined(_WIN32) && defined(__linux__)
+#include <algorithm>
 #include <cerrno>
-#include <ctime>
-#include <linux/futex.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
 
 #include "early_wake_internal.h"
 #include "nxrt/config.h"
@@ -57,58 +52,53 @@ int wait_word(const void* word, uint32_t expected, int64_t ns) {
     return r == 0x102 ? -ETIMEDOUT : 0;   // STATUS_TIMEOUT
 }
 void wake_word(const void* word) { address_wait().wake_all(word); }
-#elif defined(__linux__)
-// The futex syscall: the same primitive RtlWaitOnAddress is under Wine, without the ntdll thunk. The kernel compares the word and
-// queues the waiter in one step, so a wake that races the wait is never lost.
-int wait_word(const void* word, uint32_t expected, int64_t ns) {
-    timespec ts;
-    timespec* timeout = nullptr;
-    if (ns >= 0) {
-        ts.tv_sec = static_cast<time_t>(ns / 1000000000);
-        ts.tv_nsec = static_cast<long>(ns % 1000000000);
-        timeout = &ts;
-    }
-    const long r = ::syscall(SYS_futex, const_cast<void*>(word), FUTEX_WAIT_PRIVATE, expected, timeout, nullptr, 0);
-    return r == -1 && errno == ETIMEDOUT ? -ETIMEDOUT : 0;
-}
-void wake_word(const void* word) { ::syscall(SYS_futex, const_cast<void*>(word), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0); }
+#else
+// The shim's wait on a 4-byte word (nxos_word_wait, os/os_posix_word_wait.cpp): the futex on Linux, the same primitive RtlWaitOnAddress
+// is under Wine without the ntdll thunk; _umtx_op on the PS5; __ulock on macOS. A short sleep blocks on it rather than yielding through
+// (a SwitchToThread system call a round), which is what the game's fence polls need: forty guest threads yielding starve the render thread.
+int wait_word(const void* word, uint32_t expected, int64_t ns) { return nxos_word_wait(word, expected, ns) ? -ETIMEDOUT : 0; }
+void wake_word(const void* word) { nxos_word_wake_all(word); }
+#if defined(NXRT_PS5)
+// Offered only when its timed wait is good to short spans. Without it every short guest sleep (the game's 100 us polls: the main
+// thread's GPU and fence waits, the logic thread's wait for the main thread) yields through: a sched_yield and a clock_gettime system
+// call a round, the thread's core busy for the whole sleep, and nothing can end the sleep early (no poll wait, no early wake). The short
+// sleeps ask it for the span less its learned lateness (time.cpp wait_sleep), which works for a wait some tens of microseconds late, but
+// a timeout rounded up to a scheduler tick would make every 100 us poll a millisecond or more, and a wait that returns at once (a timeout
+// form this kernel reads differently) would spin. Eight 100 us waits at the first use: their median must lie between half the span and
+// kUmtxMaxMedianNs, else short sleeps yield through (sched_yield and a clock read a round). The line says which, with the median.
+constexpr int64_t kUmtxProbeNs = 100000, kUmtxMaxMedianNs = 300000;
 bool wait_available() {
     static const bool ok = [] {
         uint32_t word = 0;
-        return ::syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, 0, nullptr, nullptr, 0) == 0;   // wakes nobody: is there a futex at all
-    }();
-    return ok;
-}
-#elif defined(__APPLE__)
-// libSystem's ulock is Darwin's futex: __ulock_wait compares the 4-byte word and queues the waiter in one step, like
-// RtlWaitOnAddress and FUTEX_WAIT, and __ulock_wake with ULF_WAKE_ALL releases every waiter. Private API, exported by libSystem
-// since 10.12 and used by pthreads, libdispatch and Swift; there is no header for it. A short sleep that used to spin on
-// SwitchToThread (a syscall per round) now blocks, which is what the game's fence polls need: forty guest threads yielding
-// starve the render thread.
-extern "C" int __ulock_wait(uint32_t op, void* addr, uint64_t value, uint32_t timeout_us);
-extern "C" int __ulock_wake(uint32_t op, void* addr, uint64_t wake_value);
-constexpr uint32_t kUlCompareAndWait = 1;      // UL_COMPARE_AND_WAIT
-constexpr uint32_t kUlWakeAll = 0x00000100;    // ULF_WAKE_ALL
-int wait_word(const void* word, uint32_t expected, int64_t ns) {
-    // the timeout is in microseconds, 0 meaning forever; ns < 0 is the caller's "no timeout"
-    const uint32_t us = ns < 0 ? 0 : static_cast<uint32_t>(std::min<int64_t>((ns + 999) / 1000, 0xFFFFFFFFll));
-    const int r = __ulock_wait(kUlCompareAndWait, const_cast<void*>(word), expected, us);
-    return r == -1 && errno == ETIMEDOUT ? -ETIMEDOUT : 0;
-}
-void wake_word(const void* word) { __ulock_wake(kUlCompareAndWait | kUlWakeAll, const_cast<void*>(word), 0); }
-bool wait_available() {
-    static const bool ok = [] {
-        uint32_t word = 0;
-        // wakes nobody: ENOENT proves the syscall is there
-        return __ulock_wake(kUlCompareAndWait, &word, 0) == 0 || errno == ENOENT;
+        if (nxos_word_wake_one(&word) < 0) {   // wakes nobody: is the operation there at all
+            NXLOG_I("kernel", "address wait: umtx not offered (errno %d): short sleeps yield through", errno);
+            return false;
+        }
+        int64_t took[8];
+        for (int64_t& t : took) {
+            const int64_t t0 = static_cast<int64_t>(qpc::now_ns());
+            wait_word(&word, 0, kUmtxProbeNs);
+            t = static_cast<int64_t>(qpc::now_ns()) - t0;
+        }
+        std::sort(std::begin(took), std::end(took));
+        const int64_t median = took[4];
+        const bool good = median >= kUmtxProbeNs / 2 && median < kUmtxMaxMedianNs;
+        NXLOG_I("kernel", "address wait: umtx, a %lld us timed wait took %lld us (median of 8, %lld..%lld): %s", static_cast<long long>(kUmtxProbeNs / 1000),
+                static_cast<long long>(median / 1000), static_cast<long long>(took[0] / 1000), static_cast<long long>(took[7] / 1000),
+                good ? "used" : median < kUmtxProbeNs / 2 ? "does not wait, not used" : "too coarse for short sleeps, not used");
+        return good;
     }();
     return ok;
 }
 #else
-// No futex and no ulock: short sleeps yield through (SwitchToThread), which is what every POSIX host did before.
-int wait_word(const void*, uint32_t, int64_t) { return -ETIMEDOUT; }
-void wake_word(const void*) {}
-bool wait_available() { return false; }
+bool wait_available() {
+    static const bool ok = [] {
+        uint32_t word = 0;
+        return nxos_word_wake_one(&word) >= 0;   // wakes nobody: is the system call there at all
+    }();
+    return ok;
+}
+#endif
 #endif
 
 std::atomic<uint32_t> g_gen{0};       // the wake generation: the word armed sleeps wait on

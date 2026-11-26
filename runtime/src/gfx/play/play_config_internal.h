@@ -29,5 +29,8 @@ bool apply_fixed(const SettingSection& sec, const std::string& k, const std::str
 int defaults_rev();
 void apply_default_changes(Settings* s, int file_rev, std::string* added);
 void apply_default_additions(Settings* s, int file_rev, std::string* added);
+// [meta] tuning_rev 1, on a machine with fixed tuning: a file below it takes the factory value of every machine_tuned key (the reader, once).
+constexpr int kTuningRev = 1;
+void apply_fixed_tuning_revision(Settings* s);
 
 }  // namespace nxrt::play::cfg

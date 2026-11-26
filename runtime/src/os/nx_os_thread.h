@@ -11,11 +11,22 @@ HANDLE GetCurrentProcess(void);
 DWORD GetCurrentProcessId(void);
 HANDLE GetCurrentThread(void);
 DWORD GetCurrentThreadId(void);
+// The calling thread's stack, [*low, *high), as the threads library knows it (pthread_getattr_np on Linux and Android,
+// pthread_attr_get_np on the PS5, pthread_get_stackaddr_np / _stacksize_np on macOS). Both 0 when the host does not say.
+void GetCurrentThreadStackLimits(PULONG_PTR low, PULONG_PTR high);
 HANDLE OpenProcess(DWORD access, BOOL inherit, DWORD pid);
 HANDLE OpenThread(DWORD access, BOOL inherit, DWORD tid);
 BOOL TerminateProcess(HANDLE proc, UINT code);
 void ExitProcess(UINT code);
 void ExitThread(DWORD code);
+#if defined(NXRT_PS5)
+// Ends the title the way it must end (os_ps5_title.cpp): the shell is asked to close it (LoadExec "exit"), with one raw klog line
+// naming `status`; a trap follows if the shell has not closed it in 5 s. Takes no lock, so any thread can call it at any time.
+[[noreturn]] void nxos_ps5_end_title(int status);
+// The same from a thread of its own after `ms` milliseconds: armed before work that may wait on a lock (flushing stdio), so the title
+// ends even when that work never returns.
+void nxos_ps5_end_title_after(int status, unsigned ms);
+#endif
 BOOL GetExitCodeProcess(HANDLE proc, PDWORD code);
 BOOL GetExitCodeThread(HANDLE thread, PDWORD code);
 BOOL CloseHandle(HANDLE h);
@@ -63,6 +74,25 @@ DWORD GetProcessHandleCount(HANDLE proc, PDWORD count);
 #define REALTIME_PRIORITY_CLASS 0x00000100
 
 HANDLE CreateThread(void* sa, SIZE_T stack, PTHREAD_START_ROUTINE start, LPVOID arg, DWORD flags, DWORD* tid);
+// The stack size a runtime thread asks pthread_create for, given the size it wants (0: the host's default). The size as asked
+// everywhere but the PS5. There a thread asking for less than 2 MiB is given 2 MiB of direct memory with a guard page by the platform
+// layer (ps5platform's pthread_create wrap, which also frees it), and anything larger would come from the title's 640 MiB of
+// flexible memory, which a few 64 MiB guest stacks exhaust: so the request is capped there (one log line names the first).
+size_t nxos_thread_stack_bytes(size_t want);
+// The calling thread records its own CPU time, where the kernel cannot read another thread's clock (the PS5): GetThreadTimes of another
+// thread then answers what it last recorded. Cheap (a clock read and a store); nothing elsewhere. Called from busy paths every so often:
+// the system-call dispatch of guest threads, the presented frame on the render thread, the hitch monitor.
+void nxos_publish_thread_cpu(void);
+// True when other threads' CPU times come from what they recorded (above): threads that never record show none.
+bool nxos_thread_cpu_recorded(void);
+// The calling thread may be stopped while it runs (SuspendThread on a running thread, then GetThreadContext: the sampler and the
+// freeze watchdog's dump). On the PS5 the stop is a signal, and a system call it interrupts may return EINTR whatever SA_RESTART
+// says (a kevent wait among them); the runtime's own waits retry, but the platform layer's and the Vulkan driver's waits are not
+// known to, and any thread can be inside one. So there only a thread that calls this is stopped, and SuspendThread fails on the
+// others; the caller accepts that risk (diag/sampler.cpp prof_allow_stop: guest threads, only while a [prof] tool that stops
+// threads is configured).
+// Elsewhere every thread can be stopped: nothing to do.
+void nxos_thread_allow_stop(void);
 BOOL SetThreadPriority(HANDLE thread, int priority);
 int GetThreadPriority(HANDLE thread);
 BOOL SetThreadPriorityBoost(HANDLE thread, BOOL disable);

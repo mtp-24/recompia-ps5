@@ -18,7 +18,16 @@
 #endif
 #endif
 
+#if defined(NXRT_PS5)
+// The eboot's code, from its link (tools/ps5/ps5_link.py): ps5-pie.ld puts .text at address 0 of the image, which is where lld puts
+// __dso_handle (the start of the module), and ps5-pie-unwind.ld's __eh_frame_hdr_start opens the read-only segment that follows
+// the code. dladdr answers nothing for a title (the platform layer's stub) and the SDK declares no module-list call.
+extern "C" __attribute__((visibility("hidden"))) char __dso_handle;
+extern "C" __attribute__((visibility("hidden"))) const char __eh_frame_hdr_start[];
+#endif
+
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -350,6 +359,8 @@ int g_img_n = 0;
 }  // namespace
 
 void symbols_snapshot_images() {
+    static std::atomic<bool> done{false};   // the crash handler and the sampling profiler both ask (in that order, on one thread)
+    if (done.exchange(true)) return;
 #if defined(__APPLE__)
     const uint32_t n = _dyld_image_count();
     int k = 0;
@@ -410,10 +421,22 @@ void symbols_snapshot_images() {
             return 0;
         },
         nullptr);
+#elif defined(NXRT_PS5)
+    g_imgs[0].lo = reinterpret_cast<uintptr_t>(&__dso_handle);
+    g_imgs[0].hi = reinterpret_cast<uintptr_t>(__eh_frame_hdr_start);
+    std::snprintf(g_imgs[0].name, sizeof g_imgs[0].name, "eboot.bin");
+    g_img_n = g_imgs[0].hi > g_imgs[0].lo ? 1 : 0;
 #endif
 }
 
 uint64_t symbols_main_base() { return g_img_n > 0 ? static_cast<uint64_t>(g_imgs[0].lo) : 0; }
+
+bool symbols_main_range(uint64_t* lo, uint64_t* hi) {
+    if (g_img_n <= 0) return false;
+    *lo = static_cast<uint64_t>(g_imgs[0].lo);
+    *hi = static_cast<uint64_t>(g_imgs[0].hi);
+    return true;
+}
 #endif
 
 SymbolInfo symbols_lookup(uint64_t host_addr) {

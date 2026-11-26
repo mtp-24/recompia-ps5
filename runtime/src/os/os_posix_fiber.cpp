@@ -6,7 +6,9 @@
 // of its own (its registers are saved there by the first switch away); CreateFiberEx maps the stack, its reservation
 // size with an inaccessible guard page below, as Windows reserves one; SwitchToFiber saves the running fiber and
 // resumes another on the calling thread. As with Windows fibers, a fiber may be resumed on a different thread than the
-// one that suspended it, and thread-local storage is always the running thread's. The current fiber is one of those
+// one that suspended it, and thread-local storage is always the running thread's. The stack is the shim's VirtualAlloc, so it
+// comes from where the host's large allocations come from (direct memory on the PS5, whose anonymous mappings draw on the title's
+// small flexible budget; os_vm.h). The current fiber is one of those
 // thread-locals: a switch sets it before swapping and does not read it afterwards, when it may be on another thread.
 //
 // Windows ends the thread when a fiber's start routine returns; so does this. On Darwin the ucontext calls are
@@ -26,7 +28,6 @@
 #if !defined(_WIN32)
 
 #include <pthread.h>
-#include <sys/mman.h>
 #if defined(__ANDROID__)
 #include <cstdint>
 #else
@@ -138,15 +139,20 @@ LPVOID CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, LPFIBER_START_R
     size_t size = reserve > commit ? reserve : commit;
     if (size == 0) size = 1u << 20;   // Windows: the image's default reservation, 1 MiB
     size = (size + page - 1) & ~(page - 1);
-    void* m = mmap(nullptr, size + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (m == MAP_FAILED) {
+    // The guard page is the reservation's first page, never committed, so it has no access: an overflow faults instead of running into
+    // the next mapping. (On the PS5 the commit backs the whole 64 KiB unit it shares with the stack; the page still has no access.)
+    void* m = VirtualAlloc(nullptr, size + page, MEM_RESERVE, PAGE_NOACCESS);
+    if (m && !VirtualAlloc(static_cast<char*>(m) + page, size, MEM_COMMIT, PAGE_READWRITE)) {
+        VirtualFree(m, 0, MEM_RELEASE);
+        m = nullptr;
+    }
+    if (!m) {
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
-    mprotect(m, page, PROT_NONE);   // the guard page: an overflow faults instead of running into the next mapping
     Fiber* f = new (std::nothrow) Fiber{};
     if (!f) {
-        munmap(m, size + page);
+        VirtualFree(m, 0, MEM_RELEASE);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -162,7 +168,7 @@ LPVOID CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, LPFIBER_START_R
     f->ctx.fp = 0;
 #else
     if (getcontext(&f->uc) != 0) {
-        munmap(m, size + page);
+        VirtualFree(m, 0, MEM_RELEASE);
         delete f;
         SetLastError(ERROR_NOT_SUPPORTED);
         return nullptr;

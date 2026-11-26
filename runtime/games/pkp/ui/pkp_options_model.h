@@ -2,7 +2,7 @@
 // In-game Options: what a tab is to the screen (pkp_options.cpp). A tab is a TabModel: its rows (label, description, widget, value texts),
 // their values while the screen is open (cur / orig, one per slot) and what happens when a row moves, the screen commits or it discards.
 // pkp_options.cpp keeps only the slot state machine and the game's hooks and asks the model. StaticTab serves the constexpr Row tables
-// (pkp_options_internal.h); the Time, Events, Mods and Items tabs are their own models.
+// (pkp_options_internal.h); the Time, Events, Mods and Items tabs and our rows on the Game tab are their own models.
 #pragma once
 #include <algorithm>
 #include <cstddef>
@@ -61,6 +61,9 @@ public:
     virtual void pick(int, int) {}                                // Use::Rows: row i moved to pos; the rows may change
     // Changes the vector does not show while this tab is the one on screen (rows of the tab that are not on screen now).
     virtual bool hidden_changes() const { return false; }
+    // The tab has no cell in the bar on this machine: every one of its rows is left out here (StaticTab::filter). Asked whenever the bar
+    // is built or the tab changes, so it must not change while the screen is open.
+    virtual bool hidden() const { return false; }
 
     bool changed() const {
         for (int i = 0; i < count(); ++i)
@@ -72,14 +75,7 @@ public:
 // The constexpr Row tables (pkp_options_rows.cpp): a row of play-mode Settings (Row::get / Row::set) or of a [pkp] key (Row::key).
 class StaticTab : public TabModel {
 public:
-    explicit StaticTab(RowList r, void (*on_open)() = nullptr) : rows_(r.rows), count_(r.count), on_open_(on_open) {
-        // rows with a shown() predicate that says no are left out (a copy of the others); a table without such rows is used in place
-        if (std::none_of(r.rows, r.rows + r.count, [](const Row& x) { return x.shown && !x.shown(); })) return;
-        for (int i = 0; i < r.count; ++i)
-            if (!r.rows[i].shown || r.rows[i].shown()) shown_.push_back(r.rows[i]);
-        rows_ = shown_.data();
-        count_ = static_cast<int>(shown_.size());
-    }
+    explicit StaticTab(RowList r, void (*on_open)() = nullptr) : all_(r), rows_(r.rows), count_(r.count), on_open_(on_open) { filter(); }
 
     int count() const override { return count_; }
     Shape shape(int i) const override;
@@ -93,12 +89,32 @@ public:
     void commit(Apply& a) override;
     void revert() override;
     void preview(int i, int pos) override;
+    bool hidden() const override { return none_shown_; }
 
 protected:
+    // Rows with a shown() predicate that says no are left out (a copy of the others); a table without such rows is used in place. Run
+    // again at each open(): a predicate may change after start-up (the display's HDR is known only once the output is up, and the tabs
+    // are static objects built before it). A table with no predicate is left alone: its tab may size count_ itself (the bag, the events).
+    void filter() {
+        if (std::none_of(all_.rows, all_.rows + all_.count, [](const Row& x) { return x.shown != nullptr; })) return;
+        rows_ = all_.rows;
+        count_ = all_.count;
+        shown_.clear();
+        none_shown_ = false;
+        if (std::none_of(all_.rows, all_.rows + all_.count, [](const Row& x) { return x.shown && !x.shown(); })) return;
+        for (int i = 0; i < all_.count; ++i)
+            if (!all_.rows[i].shown || all_.rows[i].shown()) shown_.push_back(all_.rows[i]);
+        rows_ = shown_.data();
+        count_ = static_cast<int>(shown_.size());
+        none_shown_ = count_ == 0;
+    }
+
+    RowList all_;
     const Row* rows_;
     int count_;
     void (*on_open_)();
     std::vector<Row> shown_;   // the rows on this machine, when some are left out
+    bool none_shown_ = false;  // the table has rows and this machine shows none of them: hidden()
 };
 
 // ---- the tabs that are their own models ----
@@ -107,5 +123,6 @@ TabModel& events_tab();   // pkp_options_time.cpp: one button per event; pressin
 TabModel& mods_tab();     // pkp_options_mods.cpp: the Modtopia mods, one at a time: switch, state and settings
 TabModel& online_tab();   // pkp_options_online.cpp: the launcher's online sharing switch (a [pkp] key the runtime does not read)
 TabModel& items_tab();    // pkp_options_items.cpp: a stack of the bag and its new count, written to the bag when the screen commits
+TabModel& saves_tab();    // pkp_options_saves.cpp: on the game's Game tab, a new game or an archived save back (the game closes to do it)
 
 }  // namespace nxrt::games::pkp::options_detail

@@ -13,6 +13,7 @@
 #include <unordered_map>
 
 #include "nxrt/config.h"
+#include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/log.h"
 
@@ -106,8 +107,11 @@ void stub_handler(::Ctx* c) {
     c->v[0].d[1] = 0;
 }
 
-// void* nvnBootstrapLoader(const char* name)
+// void* nvnBootstrapLoader(const char* name). The guest's first call is a start-up stage: its loader has relocated the modules and the
+// game's graphics start-up has begun.
 void bootstrap_loader(::Ctx* c) {
+    static std::atomic<bool> first{true};
+    if (first.exchange(false, std::memory_order_relaxed)) boot_stage("nvn bootstrap");
     const char* name = reinterpret_cast<const char*>(static_cast<uintptr_t>(reg(c, 0)));
     const uint64_t a = proc_address(name);
     NXLOG_D(kTag, "nvnBootstrapLoader(\"%s\") -> 0x%llx, caller=0x%llx", name ? name : "(null)", u64(a), u64(lr(c) - 4));

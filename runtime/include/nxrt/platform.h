@@ -12,6 +12,8 @@ struct InitOptions {
     bool gamepads = true;       // init the joystick/gamepad subsystems and open pads as they are plugged in
     bool place_windows = false; // the caller puts its window at a screen position (place_window): on Linux X11 is asked for first, since
                                 // a Wayland window cannot choose where it is
+    int refresh_hz = 0;         // the refresh rate the output opens at, where the platform opens it once at start (host_profile().refresh_choice:
+                                // the PS5 takes 60 or 120); 0 = the platform's own. A window system that decides the refresh ignores it
 };
 bool init(const InitOptions& opt = {});   // idempotent; sets the SDL hints (raw mouse), SDL_Init(VIDEO|EVENTS|JOYSTICK|GAMEPAD)
 void shutdown();                           // closes the window and every opened gamepad, SDL_Quit

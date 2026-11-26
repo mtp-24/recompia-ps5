@@ -98,6 +98,9 @@ struct Info {
     const char* game_ini = "";              // the settings file the game exe reads: "pkp.ini"
     const char* shader_pack = "";           // the shader pack file: "shader_cache.pkpshc"
     const char* save_folder = "";           // save data folder under %APPDATA%: "PokopiaRecompPC" (empty: "nxrt")
+    // Files and folders in [fs] save_dir beside account/ that belong to the saved world, a null-terminated list of names: the save archive
+    // (services/fs_archive.cpp) moves them with the account folder. Null: none.
+    const char* const* save_world_files = nullptr;
 
     // ---- game data ----
     // The RomFS of the supported version holds at least this many files and bytes (0: not checked). A RomFS with less is missing files and

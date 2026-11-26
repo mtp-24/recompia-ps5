@@ -23,12 +23,20 @@
 #include <vector>
 
 #include "nxrt/diag.h"
+#include "nxrt/gauge.h"
 #include "nxrt/log.h"
 #include "nxrt/nup.h"
+#include "nxrt/qpc.h"
 #include "nxrt/write_watch.h"
 
 namespace nxrt::services::fs {
 namespace {
+
+// What the RomFS image reads from the host (its files, or the one .nup package): a load that waits on the disk shows here, against
+// fs.bytes_read (what the game asked for). Microseconds are the reads' own time, summed over the threads that read.
+GaugeCounter g_host_reads("fs.romfs.host_reads");
+GaugeCounter g_host_read_bytes("fs.romfs.host_read_bytes");
+GaugeCounter g_host_read_us("fs.romfs.host_read_us");
 
 constexpr uint32_t kNone = 0xFFFFFFFFu;     // "no entry" in every link field
 constexpr uint64_t kHeaderSize = 0x50;      // ten u64 fields
@@ -584,6 +592,15 @@ struct RomfsImage::Impl {
         std::shared_ptr<HandleBox> box = acquire(idx);
         if (!box) return false;
         const mem::ww::OsWriteScope ws(out, n);   // ReadFile fails on a page the write tracker made read-only
+        const uint64_t t0 = qpc::ticks();
+        struct Count {
+            uint64_t t0, n;
+            ~Count() {
+                g_host_reads.add(1);
+                g_host_read_bytes.add(static_cast<int64_t>(n));
+                g_host_read_us.add(static_cast<int64_t>((qpc::ticks() - t0) * 1000000 / qpc::freq()));
+            }
+        } count{t0, n};
         while (n > 0) {
             const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(n, 1ull << 30));
             OVERLAPPED ov{};

@@ -26,6 +26,7 @@ import time
 
 from .image import Image
 from . import locals as localsmod
+from . import locals_lean as leanmod
 from . import spin as spinmod
 from .env import Env
 from .sites import load_patches, load_sites
@@ -57,6 +58,7 @@ def make_env(spec):
     env.spin = True
     env.spin_yield = bool(spec.get('spin_yield') or cfg.spin_yield)
     env.locals = locals_mode(cfg, spec)
+    env.vec_locals = vec_locals_mode(cfg, spec)
     env.flags_table = spec.get('flags_table')
     env.br_plain = set(spec.get('br_plain', ()))
     env.lean_held = spec.get('lean_held', frozenset())
@@ -69,6 +71,13 @@ def locals_mode(cfg, spec):
     """How the lifted functions keep registers and flags (locals.py): None (in the Ctx), 'exact', 'aapcs' or 'lean'."""
     from .config import reg_locals_mode
     mode = reg_locals_mode(cfg, spec.get('locals'))
+    return None if mode == 'off' else mode
+
+
+def vec_locals_mode(cfg, spec):
+    """Whether the vector registers go to locals as well (locals.py): None (in the Ctx), 'on' or 'check'."""
+    from . import config
+    mode = config.vec_locals_mode(cfg, spec.get('vec_locals'))
     return None if mode == 'off' else mode
 
 
@@ -132,7 +141,7 @@ def _worker_scan(task):
 
 
 def _worker_summary(task):
-    """'lean' summary pass: (functions, {entry: locals.summarize()}) of the given ones (their text is not kept). The flag
+    """'lean' summary pass: (functions, {entry: locals_lean.summarize()}) of the given ones (their text is not kept). The flag
     flow the text pass's rewrite needs again is kept on disk, one file per group (_flows_file)."""
     env = _worker_spec(task[0])
     entries = task[1]
@@ -142,7 +151,7 @@ def _worker_summary(task):
     for a in entries:
         t = lift_function(env, a, text=False)[0]
         if a not in env.locals_summaries:                  # a PLT stub: lift_function returned before the locals pass
-            s = localsmod.stub_summary(t)
+            s = leanmod.stub_summary(t)
             if s:
                 env.locals_summaries[a] = s
     if entries:
@@ -208,7 +217,7 @@ def entered_from_outside(env, cfg, img, funcs, sums):
     out |= held & fs
     order = sorted(fs)
     for s in sums.values():
-        if s == localsmod.IMPORT:
+        if s == leanmod.IMPORT:
             continue
         for lit in s[5]:
             if lit in fs:
@@ -223,14 +232,14 @@ def entered_from_outside(env, cfg, img, funcs, sums):
 
 def flag_table(sums, env, cfg, img, all_funcs, log):
     """'lean': the flag table the text pass consults, from every function's summary (_worker_summary) and
-    locals.solve()."""
-    kept = localsmod.check_held(sums)
+    locals_lean.solve()."""
+    kept = leanmod.check_held(sums)
     log('%s: unresolved br limited to held addresses in %d functions' % (img.name, len(kept)))
     entry, entered = entered_from_outside(env, cfg, img, all_funcs, sums)
-    table, (bad_in, foreign) = localsmod.solve(sums, entry, entered)
+    table, (bad_in, foreign) = leanmod.solve(sums, entry, entered)
     log('%s: lean flag table over %d functions (%d imports): entry flags read %d, flags read after them %d, never leaving their entry flags %d; '
         'entered from outside the direct calls %d (they store their flags at returns), of them reading their entry flags %d%s'
-        % (img.name, len(sums), sum(1 for v in sums.values() if v == localsmod.IMPORT),
+        % (img.name, len(sums), sum(1 for v in sums.values() if v == leanmod.IMPORT),
            sum(1 for v in table.values() if v[0]), sum(1 for v in table.values() if v[1]),
            sum(1 for v in table.values() if v[2]), len(entered), len(bad_in),
            ' (flags stored in front of every call_indirect)' if bad_in else ''))

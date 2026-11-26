@@ -4,10 +4,12 @@
 //   * journalled (save data): the folder holds the COMMITTED state and is never written outside commit(). Writes land in a work folder
 //     (copy on write: a file is copied there the first time it is opened for writing), deletions are recorded as tombstones, and every
 //     read, existence test and listing sees the work folder over the committed one minus the tombstones. commit() is two-phase: (1) the
-//     changed files are flushed and the list of changes is written to <root>.journal.<pid>, flushed and renamed to <root>.commit -- from
-//     the rename on the commit is decided; (2) the changes are applied (deletions, folders, files moved over the committed ones) and the
-//     marker is removed. A process killed in phase 1 leaves the committed state untouched; one killed in phase 2 leaves the marker and
-//     the next open of the save finishes the apply (roll forward). Work folders and journals of dead processes are discarded.
+//     changed files are flushed and the list of changes is written to <root>.journal.<pid>.<n>, flushed and renamed to <root>.commit --
+//     from the rename on the commit is decided; (2) the changes are applied (deletions, folders, files moved over the committed ones) and
+//     the marker is removed. A process killed in phase 1 leaves the committed state untouched; one killed in phase 2 leaves the marker and
+//     the next open of the save finishes the apply (roll forward). While a decided commit cannot be finished, the open goes on from a copy
+//     of its result in a work folder of its own, and nothing ever writes into the folder its marker names. Work folders and journals of
+//     dead processes are discarded.
 //     A host failure while changing the work folder (Write / SetSize / Flush on a full disk, a file held by another program) taints the
 //     transaction: the next commit() is refused, the committed folder stays as it was and the work folder is emptied (the game ignores
 //     those results and commits anyway, which would turn a truncated file into the save). A failure in phase 1 itself refuses the commit
@@ -86,7 +88,13 @@ public:
 
     // Applies a decided-but-unfinished commit of `root` and discards work folders / journals of processes that no longer run.
     // Called by the constructor of a journalled volume; exposed for tests (a simulated crash between the phases).
-    static void recover(const std::string& root);
+    // False when a marker stands beside no save folder (a deleted save's) and cannot be removed: nothing may be built at `root` then.
+    static bool recover(const std::string& root);
+    // Deletes the save folder `root` for good, with its decided commit: the folder is moved away in one rename first, then the marker
+    // and its work folder go, so a crash at any point brings no part of the save back (recover drops a marker beside no save folder).
+    // False, logged, when the folder could not be moved (the save stays as it was), or its marker could not be removed (the folder stays
+    // moved out, kept while the marker stands; deleting the save again finishes it).
+    static bool remove_save(const std::string& root);
     // Test hook: when set to 1 commit() stops after phase 1 (the marker is written, nothing applied); 2 stops inside phase 2 after the
     // first applied change. The volume object is left as a crashed process would leave the folders.
     static void set_crash_point_for_tests(int point);

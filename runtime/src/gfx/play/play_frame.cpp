@@ -2,6 +2,8 @@
 // Play mode: the frame-boundary hook (update_hook), the keep-alive pump and the on-screen keyboard service.
 #include "play_state.h"
 
+#include "nxrt/gauge.h"
+
 namespace nxrt::play {
 using namespace detail;
 namespace detail {
@@ -65,7 +67,11 @@ int update_hook(::Ctx*, uint64_t, void*) {
         if (extras::pace_in_main()) {
             if (ll) ll->wait_in_flight();
             // With Reflex on and a frame cap, the Reflex sleep that follows is the limiter (minimum interval between simulation starts)
-            if (!(ll && ll->paces_frames())) { NXFT("limiter.main"); st.limiter.begin_frame_nohook(); }
+            if (!(ll && ll->paces_frames())) {
+                NXFT("limiter.main");
+                nxrt::HitchTimer ht(nxrt::kHpGameLimiter);
+                st.limiter.begin_frame_nohook();
+            }
             extras::pace_boundary_done();
         }
         // low latency (S14): the sleep that lets the frame start as late as the GPU allows, then the input sample marker; the events are pumped right after

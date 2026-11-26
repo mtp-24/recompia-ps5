@@ -41,6 +41,7 @@ struct DisplayConfig {
     // window but the first appears without taking the keyboard focus from the first (platform::WindowDesc::focusable).
     bool places_window = false;
     bool takes_focus = true;
+    int refresh_rate = 60;                  // [display] refresh_rate: platform::InitOptions::refresh_hz (where the platform picks the refresh at start)
 };
 DisplayConfig display();
 FrameLimiter* limiter();                    // owned by play mode; pass to nvn::BackendDesc::limiter

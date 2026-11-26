@@ -62,8 +62,17 @@ def move_sites(src, dst, by):
                 code = ' '.join(t) + (' ' if sep else '')
             out.append(code + sep + note + '\n')
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    # Rewritten only when it changes: the lift depends on this file (recomp/cmake/NxRecomp.cmake), and every configure writes it, so a
+    # new timestamp on the same text would lift every module again.
+    text = ''.join(out)
+    try:
+        with open(dst, encoding='utf-8', newline='') as f:
+            if f.read() == text:
+                return dst
+    except (OSError, ValueError):   # missing, unreadable, or not text (UnicodeDecodeError is a ValueError): written anew below
+        pass
     with open(dst, 'w', encoding='utf-8', newline='\n') as f:
-        f.writelines(out)
+        f.write(text)
     return dst
 
 

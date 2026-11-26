@@ -233,25 +233,38 @@ static inline double fp_sqrt64(double a) { double r = sqrt(a); return r == r ? r
 static inline double fp_neg64(double a) { return fp_from_bits64(fp_bits64(a) ^ 0x8000000000000000ull); }
 static inline double fp_abs64(double a) { return fp_from_bits64(fp_bits64(a) & 0x7fffffffffffffffull); }
 
+/* A host with a fused multiply-add instruction (x86-64 built for FMA, such as the PS5's -march=znver2, and AArch64): there the fused
+ * step is one instruction and is inlined at every use (NX_FMA_INLINE); elsewhere fmaf is a library call and the compiler decides.
+ * The NaN result is worked out out of line either way: inline, it made every fused step big and the loops around it slower (a
+ * game's hot functions took 12-59 % fewer Zen 2 cycles without it, by llvm-mca). */
+#if defined(__FMA__) || defined(__aarch64__)
+#define NX_FMA_INLINE inline __attribute__((always_inline))
+#else
+#define NX_FMA_INLINE inline
+#endif
 /* Fused n * m + a. NaN order is addend, n, m (measured on Unicorn, not the order of the operands in the encoding). A quiet
  * NaN addend with an invalid product (inf * 0) gives the default NaN, not the addend. */
-static inline float fp_fma32(float n, float m, float a) {
-    float r = fmaf(n, m, a);
-    if (r == r) return r;
+static inline __attribute__((noinline, cold)) float fp_fma32_nan(float n, float m, float a) {
     uint32_t bn = fp_bits32(n), bm = fp_bits32(m), ba = fp_bits32(a);
     if (fp_nan32b(ba) && !fp_snan32b(ba) &&
         ((fp_inf32b(bn) && fp_zero32b(bm)) || (fp_zero32b(bn) && fp_inf32b(bm))))
         return fp_from_bits32(0x7fc00000u);
     return fp_nan_result32(3, a, n, m);       /* the addend has the first place (Unicorn, probed), then n, then m */
 }
-static inline double fp_fma64(double n, double m, double a) {
-    double r = fma(n, m, a);
-    if (r == r) return r;
+static NX_FMA_INLINE float fp_fma32(float n, float m, float a) {
+    float r = fmaf(n, m, a);
+    return r == r ? r : fp_fma32_nan(n, m, a);
+}
+static inline __attribute__((noinline, cold)) double fp_fma64_nan(double n, double m, double a) {
     uint64_t bn = fp_bits64(n), bm = fp_bits64(m), ba = fp_bits64(a);
     if (fp_nan64b(ba) && !fp_snan64b(ba) &&
         ((fp_inf64b(bn) && fp_zero64b(bm)) || (fp_zero64b(bn) && fp_inf64b(bm))))
         return fp_from_bits64(0x7ff8000000000000ull);
     return fp_nan_result64(3, a, n, m);
+}
+static NX_FMA_INLINE double fp_fma64(double n, double m, double a) {
+    double r = fma(n, m, a);
+    return r == r ? r : fp_fma64_nan(n, m, a);
 }
 
 /* FPRecipStepFused (FRECPS) and FPRecipSqrtStepFused (FRSQRTS): the inf * 0 cases are fixed values, else a fused step. */

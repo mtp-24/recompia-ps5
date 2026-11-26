@@ -19,6 +19,8 @@ romfs/
 *.log
 *.log.prev
 pkp.ini
+!game-build/ps5/pkp.ini
+!game-build/ps5/pkp-*.ini
 pipeline_keys.bin
 # tool output
 node_modules/
@@ -40,3 +42,11 @@ __pycache__/
 # (tools/shaders/scripts/setup_ryujinx.ps1 stages the projects it needs) and a local .NET SDK
 /refs/
 tools/.dotnet/
+
+# The PS5 build's game-derived output (tools/ps5): it belongs in the work folder beside the repository; these keep a stray copy out
+lift-ps5/
+dist/
+eboot.bin
+*.nup
+*.nup.part
+shader_cache.part/

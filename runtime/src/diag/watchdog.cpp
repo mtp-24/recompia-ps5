@@ -112,9 +112,9 @@ void collect_threads(std::vector<ThreadDump>& out) {
         }
         if (h == nullptr || SuspendThread(h) == static_cast<DWORD>(-1)) {
             d.status = Status::NoSuspend;
-            // Not suspendable (no handle, a POSIX target without SuspendThread, or a Linux thread that did not stop in time,
-            // os_posix_suspend.cpp): no host stack, but the guest Ctx the thread registered is readable, and a thread
-            // blocked in an SVC left its registers there, which is where it is waiting.
+            // Not suspendable (no handle, a POSIX target without SuspendThread, a thread that did not stop in time, or on the PS5
+            // any thread unless a [prof] tool that stops threads is configured, prof_allow_stop): no host stack, but the guest Ctx
+            // the thread registered is readable, and a thread blocked in an SVC left its registers there, which is where it is waiting.
             if (d.rec.ctx) {
                 d.guest_lr = lr(d.rec.ctx);
                 d.guest_sp = sp(d.rec.ctx);
@@ -133,7 +133,7 @@ void collect_threads(std::vector<ThreadDump>& out) {
         uint64_t frames[kMaxFrames];
         size_t n = 0;
         const bool got = GetThreadContext(h, &tc) != 0;
-        if (got) n = detail::capture_stack(&tc, frames, kMaxFrames);
+        if (got) n = detail::capture_stack(&tc, frames, kMaxFrames, detail::StackOf::Stopped, {d.rec.stack_lo, d.rec.stack_hi});
         bool have_guest = false;
         uint64_t glr = 0, gsp = 0, gfp = 0;
         if (got && d.rec.ctx) {

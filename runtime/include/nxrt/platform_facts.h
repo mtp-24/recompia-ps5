@@ -13,6 +13,27 @@ inline constexpr bool kOnAndroid = true;
 inline constexpr bool kOnAndroid = false;
 #endif
 
+#if defined(NXRT_PS5)
+inline constexpr bool kOnPS5 = true;
+#else
+inline constexpr bool kOnPS5 = false;
+#endif
+
+// The GPU reads host memory it imports in place, from the one pool of memory the machine has, and no driver heap is charged for it: an
+// import costs GPU page tables, not memory. Copying the game's memory pools into shadow buffers ([nvn] pool_copy) then only spends
+// memory the host is short of (the PS5's direct memory, where the guest's memory already is).
+inline constexpr bool kImportedMemoryIsFree = kOnPS5;
+
+// The process's log is its stderr, which the host keeps (the PS5 title writes it to the kernel log): no log file unless one is named, and
+// every line goes to stderr.
+inline constexpr bool kLogIsStderr = kOnPS5;
+
+// A thread_local access is a function call: the runtime is a dlopened library on Android (the dynamic linker's TLSDESC resolver),
+// and the PS5 title has no static TLS block (-femulated-tls: __emutls_get_address). The hottest paths keep their caches where the
+// guest context finds them instead (an indirect call's function cache, an import's target: core/dispatch.cpp, core/abi_glue.cpp),
+// and a leaf import is not counted (the count is a thread_local).
+inline constexpr bool kThreadLocalsSlow = kOnAndroid || kOnPS5;
+
 // A phone or tablet: factory defaults that suit its CPU and window system (a 30 fps limit, borderless) and no spinning waits (a
 // spinning big core heats the SoC and lowers the thermal limits of the GPU and every thread). A player's own choice is never changed.
 inline constexpr bool kPhone = kOnAndroid;

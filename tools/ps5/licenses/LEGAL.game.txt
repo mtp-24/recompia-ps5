@@ -1,0 +1,29 @@
+Recompia PS5 game title - read this first
+=========================================
+
+This title was built on your own computer from your own dump of the game. Its eboot.bin contains the game's program code,
+translated from that dump. It is for your own use on your own console:
+
+  - never distribute it, upload it or share it with anyone, in whole or in part;
+  - never share the game's files that go with it (the ExeFS, the RomFS, the translated shaders, any package made from them).
+
+The game and its code belong to their owners. Not affiliated with or endorsed by Nintendo, Creatures Inc., GAME FREAK inc.,
+The Pokemon Company, Koei Tecmo or Sony.
+"PlayStation" and "PS5" are trademarks of Sony Interactive Entertainment Inc. Vulkan is a registered trademark of the Khronos
+Group Inc.; the RADV port is not a conformant product.
+
+The parts of the title that are not the game's are free software:
+  - the Recompia runtime (nxrt) and the game layer, GPL-3.0-or-later (licenses/nxrt/LICENSE; its third-party notices,
+    licenses/nxrt/THIRD_PARTY_NOTICES.md);
+  - the PS5 payload SDK fork's platform layer (GPL-3.0-or-later; with musl's regex, MIT, and dlmalloc, public domain);
+  - PS5_Vulkan's start-up code (GPL-3.0-or-later) and sce_module/libc.prx, generated from PS5_Vulkan's
+    tooling/native/libc_builder.cpp (GPL-3.0-or-later, Copyright (C) 2026 BlackBearReloaded);
+  - RADV from PS5_Mesa (MIT and the licences in licenses/radv/);
+  - LLVM's libc++, libc++abi, libunwind and compiler-rt builtins (Apache-2.0 WITH LLVM-exception);
+  - parts of the build tools adapted from Mario Kart World: Pit Stop and the PS5 Vulkan Template, both MIT (licenses/tools-ps5/).
+Together, those parts are under GPL-3.0-or-later as a whole (licenses/platform/GPL-3.0.txt).
+Their source: the Recompia PS5 repository; PS5_PayloadSDK 611893fc25ef, PS5_Vulkan 7f492b4c6f67 and PS5_Mesa 0f86253f674c, as
+published in the source/ assets of Mario Kart World: Pit Stop's ps5-0.2.1 release, with the RADV patches in the repository's
+tools/ps5/radv/ applied; LLVM 18.1.8 (llvm-project) for libc++, libc++abi and libunwind, as shipped prebuilt in
+ps5-payload-sdk v0.42, and the compiler-rt builtins of Pit Stop's ps5-0.2.1 builder. A Recompia PS5 release lists them all
+in its SOURCES.txt and carries the source archive of each but LLVM (its link is given there).

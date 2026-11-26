@@ -18,6 +18,7 @@
 #include "nxrt/frame_limiter.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gfx.h"
+#include "nxrt/host_device.h"
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
 #include "nxrt/platform.h"
@@ -94,10 +95,21 @@ VkPresentModeKHR to_vk(PresentMode m) {
 
 // ---- PNG helpers ------------------------------------------------------------------------------------------------------
 std::atomic<int> g_png_writes{0};   // screenshots requested and not yet written to disk
+// HDR screenshots being converted on their worker (capture_rgba). request_screenshot refuses while one is: the conversion used to run on
+// the render thread, which kept the capture slot until it was done, so frames could never queue up behind it (a 4K HDR frame is 33 to
+// 66 MB and seconds of a core; a shot per frame, [nvn] shot_frames, would pile up gigabytes).
+std::atomic<int> g_hdr_converting{0};
 
-// Waits (at most 15 s) for screenshot files still being written; called before the test runner exits.
+// Waits (at most 15 s by the clock, however long each sleep takes) for screenshot files still being written; called before the test runner exits.
 void wait_screenshot_writes() {
-    for (int i = 0; i < 1500 && g_png_writes.load() > 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (g_png_writes.load() > 0 && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+}
+
+void wait_hdr_screenshot_conversion() {   // at most 15 s, like wait_screenshot_writes: a worker that never ran must not hold the frame forever
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (g_hdr_converting.load(std::memory_order_acquire) > 0 && std::chrono::steady_clock::now() < end)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
 }
 
 bool save_png_rgba(const std::string& path, const uint8_t* rgba, uint32_t w, uint32_t h) {
@@ -109,6 +121,52 @@ bool save_png_rgba(const std::string& path, const uint8_t* rgba, uint32_t w, uin
     if (!ok) NXLOG_E(kTag, "could not write %s: %s", path.c_str(), SDL_GetError());
     return ok;
 }
+
+namespace {
+// A frame read back for a screenshot (end_frame): the swapchain's bytes and what they mean.
+struct CaptureJob {
+    std::vector<uint8_t> raw;
+    uint32_t w = 0, h = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    bool hdr = false;            // the output is not 8-bit SDR
+    extras::HdrState hs;         // paper white and peak as the frame was captured
+    std::string extras_base;     // [gfx] hdr_shot_extras: the false-colour map and the PFM go to <base>.hdrmap.png / <base>.pfm ("" = none)
+};
+
+// The captured frame as RGBA8. HDR: the picture clipped to SDR (paper white = 1.0), its brightness statistics logged, the extras written
+// when asked. An HDR frame is two transfer functions per channel per pixel: 4.7 s at 4K on the PS5, where the play profile's screenshot
+// every 5 minutes froze the game for that long while this ran on the render thread; a screenshot to a file runs it on its worker.
+std::vector<uint8_t> capture_rgba(CaptureJob& j) {
+    std::vector<uint8_t> px;
+    if (!j.hdr) {
+        px = std::move(j.raw);
+        if (j.format == VK_FORMAT_B8G8R8A8_UNORM || j.format == VK_FORMAT_B8G8R8A8_SRGB)
+            for (size_t i = 0; i < px.size(); i += 4) std::swap(px[i], px[i + 2]);
+        for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
+        return px;
+    }
+    const extras::CaptureFormat cf = j.format == VK_FORMAT_R16G16B16A16_SFLOAT ? extras::CaptureFormat::Rgba16F
+                                   : j.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ? extras::CaptureFormat::A2R10G10B10 : extras::CaptureFormat::A2B10G10R10;
+    const bool extras_now = !j.extras_base.empty();
+    std::vector<float> lin;
+    std::vector<uint8_t> map;
+    extras::HdrCaptureStats cs;
+    if (!extras::decode_hdr_capture(cf, j.raw.data(), j.w, j.h, j.hs.paper_white_nits, extras_now ? &lin : nullptr, &px, extras_now ? &map : nullptr, &cs)) {
+        px.assign(static_cast<size_t>(j.w) * j.h * 4, 0);
+        return px;
+    }
+    NXLOG_I(kTag, "HDR screenshot: %s (paper white %.0f nits, peak %.0f)", extras::capture_stats_line(cs).c_str(), j.hs.paper_white_nits, j.hs.peak_nits);
+    if (extras_now) {   // on a worker of their own, beside the PNG's encode
+        g_png_writes.fetch_add(1);
+        std::thread([base = j.extras_base, lin = std::move(lin), map = std::move(map), w = j.w, h = j.h, scale = j.hs.paper_white_nits / 100.0f]() {
+            save_png_rgba(base + ".hdrmap.png", map.data(), w, h);
+            extras::write_pfm(base + ".pfm", lin, w, h, scale);
+            g_png_writes.fetch_sub(1);
+        }).detach();
+    }
+    return px;
+}
+}  // namespace
 
 bool load_png_rgba(const std::string& path, std::vector<uint8_t>* rgba, uint32_t* w, uint32_t* h) {
     SDL_Surface* s = SDL_LoadPNG(path.c_str());
@@ -422,7 +480,9 @@ struct Renderer::Impl {
         hs.game_max_fall = prev.game_max_fall;
         hs.game_display_max_nits = prev.game_display_max_nits;
         hs.metadata_serial = prev.metadata_serial + 1;
-        const bool forced = es.hdr.mode == extras::HdrMode::On || es.hdr.mode == extras::HdrMode::Native;   // Native: the game's HDR TV path, forced like On
+        // Native: the game's HDR TV path, forced like On. Forced only where this machine can send HDR to the display (host_hdr_output: always on a
+        // desktop; a console's TV must take HDR: its title cannot force HDR onto an SDR TV, whose settings hide the HDR rows that would undo it).
+        bool forced = es.hdr.mode == extras::HdrMode::On || es.hdr.mode == extras::HdrMode::Native;
         wanted = extras::OutputKind::Sdr8;
         if (es.hdr.mode != extras::HdrMode::Off) {
             bool o10 = false, osc = false;
@@ -439,6 +499,11 @@ struct Renderer::Impl {
                     if (f.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT && f.format == VK_FORMAT_R16G16B16A16_SFLOAT) osc = true;
                 }
                 extras::query_display_hdr(platform::native_hwnd(), &di);
+                if (forced && !host_hdr_output()) {
+                    NXLOG_I(kTag, "HDR: [hdr] mode %s, but the display does not take HDR and this machine cannot force it: as auto",
+                            es.hdr.mode == extras::HdrMode::Native ? "native" : "on");
+                    forced = false;
+                }
                 if (di.valid && di.formats_tell) di.hdr_enabled = o10 || osc;
                 NXLOG_I(kTag, "HDR: surface offers HDR10 %s, scRGB %s; display %s: hdr %s, peak %.0f nits, SDR white %.0f nits (%s)", o10 ? "yes" : "no", osc ? "yes" : "no",
                         di.monitor, di.hdr_enabled ? "on" : "off", di.max_nits, di.sdr_white_nits, di.how);
@@ -449,8 +514,10 @@ struct Renderer::Impl {
                 if (o10 || osc) NXLOG_I(kTag, "HDR: the surface lists HDR formats but the system does not report HDR on for this monitor (%s): SDR output (set [hdr] mode = on to force HDR)", di.how);
                 o10 = osc = false;
             }
-            const bool pick10 = es.hdr.format == extras::HdrFormat::Hdr10 ? o10 : es.hdr.format == extras::HdrFormat::ScRgb ? false : o10;
-            const bool pickSc = es.hdr.format == extras::HdrFormat::ScRgb ? osc : es.hdr.format == extras::HdrFormat::Hdr10 ? false : (!o10 && osc);
+            // [hdr] format is a choice only where the machine offers one (HdrOutput::Always); elsewhere it is auto, as its row is hidden there
+            const extras::HdrFormat fmt = host_profile().hdr_output == HdrOutput::Always ? es.hdr.format : extras::HdrFormat::Auto;
+            const bool pick10 = fmt == extras::HdrFormat::Hdr10 ? o10 : fmt == extras::HdrFormat::ScRgb ? false : o10;
+            const bool pickSc = fmt == extras::HdrFormat::ScRgb ? osc : fmt == extras::HdrFormat::Hdr10 ? false : (!o10 && osc);
             if (pick10) wanted = extras::OutputKind::Hdr10;
             else if (pickSc) wanted = extras::OutputKind::ScRgb;
             hs.scene_hdr = wanted != extras::OutputKind::Sdr8 || forced;
@@ -1140,45 +1207,39 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
 
     if (cap) {
         vkWaitForFences(s.vk(), 1, &slot.fence, VK_TRUE, UINT64_MAX);
-        std::vector<uint8_t> raw(static_cast<size_t>(w) * h * bpp);
+        CaptureJob job;
+        job.raw.resize(static_cast<size_t>(w) * h * bpp);
         s.dev->invalidate_buffer(cap);
-        std::memcpy(raw.data(), cap.mapped, raw.size());
+        std::memcpy(job.raw.data(), cap.mapped, job.raw.size());
         s.dev->destroy_buffer(cap);
-        std::vector<uint8_t> px;
-        if (s.kind != extras::OutputKind::Sdr8) {
-            // HDR: the PNG is the picture clipped to SDR (paper white = 1.0); next to it a false-colour map of the brightness above paper white and a
-            // PFM with the scene-linear values (1.0 = paper white), and the statistics in the log.
-            const extras::HdrState hs = extras::hdr_state();
-            const extras::CaptureFormat cf = s.format == VK_FORMAT_R16G16B16A16_SFLOAT ? extras::CaptureFormat::Rgba16F
-                                           : s.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ? extras::CaptureFormat::A2R10G10B10 : extras::CaptureFormat::A2B10G10R10;
-            std::vector<float> lin;
-            std::vector<uint8_t> map;
-            extras::HdrCaptureStats cs;
-            if (extras::decode_hdr_capture(cf, raw.data(), w, h, hs.paper_white_nits, &lin, &px, &map, &cs)) {
-                if (!s.cap_path.empty()) {
-                    std::string base = s.cap_path;
-                    if (base.size() > 4 && base.compare(base.size() - 4, 4, ".png") == 0) base.resize(base.size() - 4);
-                    save_png_rgba(base + ".hdrmap.png", map.data(), w, h);
-                    extras::write_pfm(base + ".pfm", lin, w, h, hs.paper_white_nits / 100.0f);
-                    NXLOG_I(kTag, "HDR screenshot: %s (paper white %.0f nits, peak %.0f)", extras::capture_stats_line(cs).c_str(), hs.paper_white_nits, hs.peak_nits);
-                }
-            } else {
-                px.assign(static_cast<size_t>(w) * h * 4, 0);
+        job.w = w;
+        job.h = h;
+        job.format = s.format;
+        job.hdr = s.kind != extras::OutputKind::Sdr8;
+        if (job.hdr) {
+            job.hs = extras::hdr_state();
+            // With [gfx] hdr_shot_extras, next to the PNG a false-colour map of the brightness above paper white and a PFM with the
+            // scene-linear values (1.0 = paper white). On by default on a desktop; off on a console, whose title folder is the only place
+            // for them (a 4K PFM is 100 MB) and whose boot screenshots come seconds apart.
+            static const bool extras_wanted = config_get_bool("gfx", "hdr_shot_extras", host_profile().kind != HostKind::Console);
+            if (extras_wanted && !s.cap_path.empty()) {
+                job.extras_base = s.cap_path;
+                if (job.extras_base.size() > 4 && job.extras_base.compare(job.extras_base.size() - 4, 4, ".png") == 0) job.extras_base.resize(job.extras_base.size() - 4);
             }
-        } else {
-            px = std::move(raw);
-            if (s.format == VK_FORMAT_B8G8R8A8_UNORM || s.format == VK_FORMAT_B8G8R8A8_SRGB)
-                for (size_t i = 0; i < px.size(); i += 4) std::swap(px[i], px[i + 2]);
-            for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
         }
-        if (!s.cap_path.empty()) {
-            // the PNG encode takes seconds: write it on a worker so the frame is not held up (wait_screenshot_writes before exit)
-            std::thread([path = s.cap_path, data = s.cap_out ? px : std::move(px), w, h]() {
-                if (save_png_rgba(path, data.data(), w, h)) NXLOG_I(kTag, "screenshot %ux%u written to %s", w, h, path.c_str());
+        if (s.cap_out) {
+            *s.cap_out = capture_rgba(job);   // the caller waits for the pixels (capture_next_frame): converted here
+        } else if (!s.cap_path.empty()) {
+            // the conversion (seconds for an HDR frame) and the PNG encode run on a worker so the frame is not held up (wait_screenshot_writes
+            // before exit)
+            if (job.hdr) g_hdr_converting.fetch_add(1);
+            std::thread([path = s.cap_path, job = std::move(job)]() mutable {
+                const std::vector<uint8_t> px = capture_rgba(job);
+                if (job.hdr) g_hdr_converting.fetch_sub(1);
+                if (save_png_rgba(path, px.data(), job.w, job.h)) NXLOG_I(kTag, "screenshot %ux%u written to %s", job.w, job.h, path.c_str());
                 g_png_writes.fetch_sub(1);
             }).detach();
         }
-        if (s.cap_out) *s.cap_out = std::move(px);
         if (s.cap_w) *s.cap_w = w;
         if (s.cap_h) *s.cap_h = h;
         s.cap_pending.store(false, std::memory_order_relaxed);
@@ -1240,6 +1301,12 @@ bool Renderer::headless() const { return impl_->headless; }
 
 bool Renderer::request_screenshot(const std::string& png_path, bool bare) {
     if (impl_->cap_claim.exchange(true, std::memory_order_acq_rel)) return false;
+    // An HDR frame still converting: retry (as while it held the slot). Checked under the claim: end_frame counts the conversion before it
+    // releases the slot, so a request cannot slip in between.
+    if (g_hdr_converting.load(std::memory_order_acquire) > 0) {
+        impl_->cap_claim.store(false, std::memory_order_release);
+        return false;
+    }
     g_png_writes.fetch_add(1);   // until the worker has written the file (wait_screenshot_writes)
     impl_->cap_path = png_path;
     impl_->cap_bare.store(bare, std::memory_order_relaxed);

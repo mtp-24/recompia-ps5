@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // std::atomic_ref for a standard library that does not have it yet: the NDK r28 libc++ (a trimmed LLVM 19 snapshot) leaves it out,
 // although the compiler's builtins are there. The runtime uses atomic_ref on plain integers in guest-shared memory (HID rings, NVN
-// semaphores, the co-op link queue). Force-included by CMake on Android only (runtime/CMakeLists.txt); a library that has it
+// semaphores, the co-op link queue). Force-included by CMake on Android and the PS5 (libc++ 18) only (runtime/CMakeLists.txt); a library that has it
 // (__cpp_lib_atomic_ref) makes this file empty. Only the members the tree uses, on the __atomic builtins libc++ itself uses.
 #pragma once
 #if defined(__cplusplus)

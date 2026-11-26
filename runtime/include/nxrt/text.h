@@ -40,6 +40,17 @@ inline void trim_blanks(std::string& s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '	')) s.erase(s.begin());
 }
 
+// The pieces of s between the separators, empty ones included ("a,,b" -> "a", "", "b"; "" -> one empty piece). Not trimmed.
+inline std::vector<std::string> split(std::string_view s, char sep) {
+    std::vector<std::string> out;
+    for (size_t start = 0;;) {
+        const size_t at = s.find(sep, start);
+        out.emplace_back(s.substr(start, at == std::string_view::npos ? std::string_view::npos : at - start));
+        if (at == std::string_view::npos) return out;
+        start = at + 1;
+    }
+}
+
 // The first max_bytes bytes of b as hex ("|" every 16 bytes, "..." when cut). For the Debug lines that dump a payload.
 inline std::string hex_head(const std::vector<uint8_t>& b, size_t max_bytes) {
     static const char kHex[] = "0123456789abcdef";

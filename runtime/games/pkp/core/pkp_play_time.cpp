@@ -25,7 +25,6 @@ namespace nxrt::games::pkp {
 namespace {
 
 constexpr const char* kTag = "pkp";
-constexpr const char* kFileName = "play_time.ini";   // the launcher reads it under this name (play_time.rs FILE)
 constexpr const char* kSection = "play_time";
 using Clock = std::chrono::steady_clock;
 constexpr auto kEvery = std::chrono::seconds(60);
@@ -71,7 +70,7 @@ void flush() {
 
 void install(const FeatureInstall& in) {
     g.base = in.base;
-    g.path = save_files::u8(save_files::save_dir() / kFileName);
+    g.path = save_files::u8(save_files::save_dir() / save_files::kPlayTimeFile);
     g.key = save_files::account_key();
 }
 

@@ -9,6 +9,17 @@
 
 namespace nxrt::games::pkp::save_files {
 
+// The files and folders beside account/ that the game layer writes for the saved world, named once here. All of them belong to the world
+// the account folder holds, so the save archive moves them with it (kWorldFiles, game::Info::save_world_files): the play time is the
+// save's own count; the co-op bag records are the group's players' bags in that world; the co-op copy's stamp, the other members' known
+// stamps and a received copy on its way in all describe that world's files.
+constexpr const char* kPlayTimeFile = "play_time.ini";       // pkp_play_time.cpp (the launcher reads it under this name, play_time.rs)
+constexpr const char* kBagsFolder = "bags";                  // pkp_coop_bags.cpp: <member key>.bin
+constexpr const char* kCoopStampFile = "stamp.json";         // pkp_coop_saveset.cpp (coop_save.rs STAMP)
+constexpr const char* kCoopPeersFile = "peers.json";         // pkp_coop_saveset.cpp (coop_save.rs PEERS)
+constexpr const char* kCoopIncomingFolder = "incoming";      // pkp_coop_saveset.cpp: a received copy before it is applied
+inline constexpr const char* kWorldFiles[] = {kPlayTimeFile, kBagsFolder, kCoopStampFile, kCoopPeersFile, kCoopIncomingFolder, nullptr};
+
 std::filesystem::path from_u8(const std::string& s);
 std::string u8(const std::filesystem::path& p);
 

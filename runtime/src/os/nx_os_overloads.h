@@ -9,6 +9,7 @@
 #if defined(__cplusplus)
 
 // ---- C++ overloads: the path/name parameters ----------------------------------------------------------------
+#include <cerrno>
 #include <cstring>   // std::strchr: libstdc++'s <string.h> leaves the C functions in the global namespace only
 #include <string>
 
@@ -19,6 +20,18 @@ std::string nxos_utf8(const wchar_t* s);
 // Linux (".", not "", when HOME is unset); on Android the working directory, which is the game folder the runtime was started in
 // (--game), because an app's private storage is out of the player's reach. The services' save folder default builds on it.
 std::string nxos_app_data_dir();
+
+// The console user the program runs for, and that user's name: a PS5 title runs for the user the system started it for (os_ps5_user.cpp).
+// kNxosConsoleUsers says whether the system has such users at all; where it does, false from nxos_console_user means the started user
+// could not be read. A desktop or a phone has none (one player per program). The services' account follows it, so each user of a
+// console keeps their own saves (services/common.cpp).
+#if defined(NXRT_PS5)
+inline constexpr bool kNxosConsoleUsers = true;
+bool nxos_console_user(uint32_t* id, std::string* name);
+#else
+inline constexpr bool kNxosConsoleUsers = false;
+NX_OS_INLINE bool nxos_console_user(uint32_t*, std::string*) { return false; }
+#endif
 
 NX_OS_INLINE HANDLE CreateFileW(LPCWSTR p, DWORD a, DWORD sh, void* sa, DWORD d, DWORD f, HANDLE t) {
     (void)t;
@@ -93,19 +106,17 @@ NX_OS_INLINE HANDLE CreateDirectoryW(LPCWSTR p, void* sa) { (void)sa; return nxo
 NX_OS_INLINE HANDLE CreateDirectoryW(LPCSTR p, void* sa) { (void)sa; return nxos_create_directory(p); }
 NX_OS_INLINE BOOL RemoveDirectoryW(LPCWSTR p) { return nxos_remove_directory(nxos_utf8(p).c_str()); }
 NX_OS_INLINE BOOL RemoveDirectoryW(LPCSTR p) { return nxos_remove_directory(p); }
-// The process working directory: chdir on the UTF-8 path, with the Win32 separators the callers build converted.
-NX_OS_INLINE BOOL SetCurrentDirectoryW(LPCWSTR p) {
-    std::string path = nxos_utf8(p);
-    for (char& c : path)
-        if (c == '\\') c = '/';
-    return ::chdir(path.c_str()) == 0;
-}
+// The process working directory: chdir on the UTF-8 path, with the Win32 separators the callers build converted (on the PS5 the title's
+// chdir is the shim's own when the kernel refuses it, os_ps5_paths.cpp). A failure sets the last error from errno.
 NX_OS_INLINE BOOL SetCurrentDirectoryW(LPCSTR p) {
     std::string path = p ? p : "";
     for (char& c : path)
         if (c == '\\') c = '/';
-    return ::chdir(path.c_str()) == 0;
+    if (::chdir(path.c_str()) == 0) return TRUE;
+    nxos_set_error_from_errno(errno);
+    return FALSE;
 }
+NX_OS_INLINE BOOL SetCurrentDirectoryW(LPCWSTR p) { return SetCurrentDirectoryW(nxos_utf8(p).c_str()); }
 // The MSVC CRT's _putenv("NAME=value"): setenv, and unsetenv when the value is empty.
 NX_OS_INLINE int _putenv(const char* s) {
     if (!s) return -1;

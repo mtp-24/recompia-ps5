@@ -67,8 +67,8 @@ NTSTATUS BCryptGenRandom(void* alg, PUCHAR buf, ULONG len, ULONG flags) {
     (void)alg;
     (void)flags;   // BCRYPT_USE_SYSTEM_PREFERRED_RNG is the only flag the runtime passes
     if (!buf || len == 0) return 0;
-#if defined(__APPLE__)
-    ::arc4random_buf(buf, len);
+#if defined(__APPLE__) || defined(NXRT_PS5)
+    ::arc4random_buf(buf, len);   // PS5: the platform layer's, on the kernel's random source (tools/ps5/ps5_link.py DEFSYM_CORE)
 #else
     if (::getentropy(buf, len) != 0) return -1;   // STATUS_UNSUCCESSFUL: the caller reports no randomness
 #endif

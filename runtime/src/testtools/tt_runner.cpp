@@ -44,11 +44,15 @@ bool Runner::load(const std::string& script_file, const RegionTable* regions, st
     has_keys_ = false;
     regions_ = regions;
     live_path_ = config_get_str("test", "live", "");
+    // [test] live_wait = block (default): with no new line in the live file the frame waits for one, so the game only advances while steps
+    // run. run: the frame goes on and the game keeps running (and keeps the pad as the last steps left it) until lines arrive.
+    live_run_ = config_get_str("test", "live_wait", "block") == "run";
     warp_wait_loader_ = config_get_bool("test", "warp_wait_loader", true);
     warp_loader_max_ms_ = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("test", "warp_loader_max_ms", 30000)));
     gate_open_ = false; idle_frames_ = 0; gate_start_ms_ = 0;
     live_off_ = 0;
     live_lines_ = 0;
+    live_note_kept_ = live_idle_written_ = false;
     const bool ok = parse_script_file(script_file, regions, &script_, err);
     for (const Step& st : script_.steps) {
         if (st.kind == StepKind::Key || st.kind == StepKind::KeyDown || st.kind == StepKind::KeyUp) has_keys_ = true;
@@ -168,16 +172,24 @@ bool Runner::poll_live(uint64_t k, const GameState& s, bool valid) {
                 NXLOG_E("tt", "live: %s (these %d lines are skipped)", err.c_str(), n);
                 live_lines_ += n;
                 wrote = write_live_status(k, s, valid, ("parse error: " + err).c_str());
+                live_note_kept_ = live_run_ && wrote;      // not written (a reader holds the file): the idle write keeps the count current
                 continue;
             }
             live_lines_ += n;
+            live_note_kept_ = false;
+            live_idle_written_ = false;
             for (Step& st : add.steps) {
                 st.line += 0;
                 script_.steps.push_back(st);
             }
             if (!add.steps.empty()) return true;       // the status is written when these have run and the runner is idle again
             wrote = write_live_status(k, s, valid, "ok");        // comments and blank lines only
+            live_idle_written_ = wrote;                          // run mode: the note stands until the next periodic idle write
             continue;
+        }
+        if (live_run_) {                  // the game runs on: the status twice a second is enough, and a parse error stays until new lines come
+            if (!live_note_kept_ && (k % 30 == 0 || !live_idle_written_)) live_idle_written_ = write_live_status(k, s, valid, "idle");
+            return false;
         }
         if (!wrote) wrote = write_live_status(k, s, valid, "idle");
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -216,6 +228,7 @@ void Runner::frame(uint64_t k, const GameState& s, bool valid, ::Ctx* c) {
         if (idx_ >= script_.steps.size() && !live_path_.empty()) {
             if (poll_live(k, s, valid)) continue;
             if (done_) return;
+            if (live_run_) return;          // nothing new: this frame runs with the pad as it is
         }
         if (idx_ >= script_.steps.size()) {
             done_ = true;

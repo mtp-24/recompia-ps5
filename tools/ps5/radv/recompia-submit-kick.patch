@@ -1,0 +1,429 @@
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -110,15 +110,52 @@
+  * evictions before what follows. */
+ void radv_ps5_cpu_flush(const void *address, size_t bytes);
+ 
++/* A queue's part in the kick thread's work (RADV_PS5_KICK): the marker its
++ * submissions' words write, set by the queue, and its idle-mode deferral,
++ * the kick thread's under its lock: whether submissions were made without a
++ * kick since the last suspend point, the newest one's marker value, the
++ * marker's value at the last look, when to look again, and the next queue
++ * with a deferral; deferred is also written atomically, so
++ * radv_ps5_kick_if_deferred can look at it without the lock. The kick thread
++ * reads the state and the marker until the deferral ends, so both must live
++ * that long: the process's queue, which holds them, is never freed
++ * (radv_ps5_queue_get). */
++struct radv_ps5_kick_state {
++   volatile uint32_t *marker;
++   bool deferred;
++   uint32_t target;
++   uint32_t seen;
++   uint64_t check_ns;
++   struct radv_ps5_kick_state *next_deferred;
++};
++
+ /* Submits count PM4 words at words (GPU-visible memory whose CPU lines have
+  * been flushed). The words end with a packet that writes marker_value to
+- * marker once they have run; the host model writes it at once. */
+-int radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value);
++ * kick->marker once they have run; the host model writes it at once. Without
++ * a kick state the submission is always kicked (RADV_PS5_KICK). */
++int radv_ps5_submit(uint32_t *words, uint32_t count, struct radv_ps5_kick_state *kick, uint32_t marker_value);
+ 
+-/* The nanoseconds radv_ps5_submit spent since the last call, in the cache
+- * flush, in sceAgcDriverSubmitDcb and in sceAgcSuspendPoint (called with the
+- * submit lock held, as radv_ps5_submit is). */
+-void radv_ps5_submit_times(uint64_t times[3]);
++/* What radv_ps5_submit and the kick thread did since the last call (called
++ * with the submit lock held, as radv_ps5_submit is): the nanoseconds in the
++ * cache flush, in sceAgcDriverSubmitDcb and in sceAgcSuspendPoint, the suspend
++ * points passed, the sceAgcDriverSubmitDcb calls made while the kick thread
++ * was at one and their nanoseconds, and the deferred kicks passed because the
++ * marker made no progress (RADV_PS5_KICK=idle). */
++struct radv_ps5_submit_stats {
++   uint64_t flush_ns;
++   uint64_t agc_ns;
++   uint64_t suspend_ns;
++   uint32_t kicks;
++   uint32_t agc_busy_calls;
++   uint64_t agc_busy_ns;
++   uint32_t rescues;
++};
++void radv_ps5_submit_stats(struct radv_ps5_submit_stats *stats);
++/* Passes the suspend point a deferred kick of the queue's submissions still
++ * owes, at once: a CPU wait for the GPU never waits for the rescue
++ * (RADV_PS5_KICK=idle). */
++void radv_ps5_kick_if_deferred(struct radv_ps5_kick_state *kick);
++
+ /* The tessellation factor ring the GPU uses from the next submission on (AGC
+  * owns its registers); 0 or the system software's error. */
+ int radv_ps5_set_tess_factor_ring(uint64_t va, uint32_t size);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -16,6 +16,7 @@
+ 
+ #include "c11/threads.h"
+ #include "util/macros.h"
++#include "util/cnd_monotonic.h"
+ #include "util/os_time.h"
+ #include "util/simple_mtx.h"
+ #include "util/u_atomic.h"
+@@ -911,33 +912,127 @@
+    *memory = (struct radv_ps5_memory){.physical = -1};
+ }
+ 
+-/* Where radv_ps5_submit's time went (radv_ps5_submit_times); [2] is the kick
+- * thread's. */
+-static uint64_t radv_ps5_submit_ns[3];
++/* What radv_ps5_submit and the kick thread did (radv_ps5_submit_stats);
++ * every field is added to atomically. */
++static struct radv_ps5_submit_stats radv_ps5_stats;
+ 
+ /* Without a suspend point after it the console starts a submission up to a
+  * refresh late (PS5_Vulkan R68), and the suspend point took about 0.3 ms a
+  * submission of the submitting thread (RPCS3's renderer: 2,000 of them in
+  * 10 s). A thread of its own makes it instead, as soon as a submission is
+- * made; submissions made while it is at one share the next. */
+-static mtx_t radv_ps5_kick_lock;
+-static cnd_t radv_ps5_kick_wanted;
++ * made; submissions made while it is at one share the next.
++ *
++ * Experiment (RADV_PS5_KICK, read at the first submission): "always", the
++ * default, kicks after every submission. "idle" kicks only after one made
++ * while the GPU had run everything before it (its marker names the sequence
++ * before the submission's); one made behind running work is left for the GPU
++ * to reach on its own, and the kick thread watches that queue's marker
++ * (radv_ps5_kick_state): 200 us with no progress while a queue's deferred
++ * work is outstanding passes a suspend point (a rescue). A suspend point
++ * follows every deferred submission of every queue, so it ends every
++ * deferral. A CPU wait on a queue kicks its deferral at once
++ * (radv_ps5_kick_if_deferred). Submissions without a kick state (the GPU
++ * clock read) always kick. */
++enum radv_ps5_kick_mode {
++   RADV_PS5_KICK_ALWAYS,
++   RADV_PS5_KICK_IDLE,
++};
++static uint64_t radv_ps5_kick_rescue_ns = UINT64_C(200000); /* RADV_PS5_KICK_RESCUE_US overrides */
++
++static enum radv_ps5_kick_mode radv_ps5_kick_mode;
++static mtx_t radv_ps5_kick_lock;
++static struct u_cnd_monotonic radv_ps5_kick_wanted;
+ static bool radv_ps5_kick_pending;
++/* Idle mode, under the kick lock: the queues with submissions made without a
++ * kick since the last suspend point, linked by next_deferred. */
++static struct radv_ps5_kick_state *radv_ps5_kick_deferred;
++/* Set while the kick thread is in sceAgcSuspendPoint (atomic). */
++static uint32_t radv_ps5_kick_suspending;
+ static once_flag radv_ps5_kick_once = ONCE_FLAG_INIT;
+ 
++/* The marker's value, past its CPU cache line (radv_ps5_queue_poll). */
++static uint32_t
++radv_ps5_marker_read(volatile uint32_t *marker)
++{
++   radv_ps5_cpu_flush((const void *)marker, sizeof(*marker));
++   return *marker;
++}
++
++/* Whether a marker value names value or a later sequence (the low 32 bits of
++ * sequences, which never lag by 2^31). */
++static bool
++radv_ps5_marker_reached(uint32_t marker, uint32_t value)
++{
++   return (int32_t)(marker - value) >= 0;
++}
++
++/* Idle mode, under the kick lock: looks at the marker of each deferring queue
++ * that is due. A queue whose deferred submissions the GPU has all run leaves
++ * the list; one whose marker moved is looked at again a rescue delay later.
++ * Returns whether a marker made no progress for the rescue delay; if not,
++ * *next is when the next look is due (UINT64_MAX with no queue left). */
++static bool
++radv_ps5_kick_watch(uint64_t now, uint64_t *next)
++{
++   *next = UINT64_MAX;
++   struct radv_ps5_kick_state **at = &radv_ps5_kick_deferred;
++   while (*at) {
++      struct radv_ps5_kick_state *const kick = *at;
++      if (now >= kick->check_ns) {
++         const uint32_t marker = radv_ps5_marker_read(kick->marker);
++         if (radv_ps5_marker_reached(marker, kick->target)) {
++            /* The GPU ran the queue's deferred submissions without a kick. */
++            p_atomic_set(&kick->deferred, false);
++            *at = kick->next_deferred;
++            continue;
++         }
++         if (marker == kick->seen)
++            return true;
++         kick->seen = marker;
++         kick->check_ns = now + radv_ps5_kick_rescue_ns;
++      }
++      *next = MIN2(*next, kick->check_ns);
++      at = &kick->next_deferred;
++   }
++   return false;
++}
++
+ static int
+ radv_ps5_kick_body(void *unused)
+ {
+    (void)unused;
+    mtx_lock(&radv_ps5_kick_lock);
+    for (;;) {
+-      while (!radv_ps5_kick_pending)
+-         cnd_wait(&radv_ps5_kick_wanted, &radv_ps5_kick_lock);
++      if (!radv_ps5_kick_pending) {
++         if (!radv_ps5_kick_deferred) {
++            u_cnd_monotonic_wait(&radv_ps5_kick_wanted, &radv_ps5_kick_lock);
++            continue;
++         }
++         uint64_t next;
++         if (!radv_ps5_kick_watch(os_time_get_nano(), &next)) {
++            if (next != UINT64_MAX) {
++               const struct timespec until = {
++                  .tv_sec = (time_t)(next / 1000000000),
++                  .tv_nsec = (long)(next % 1000000000),
++               };
++               u_cnd_monotonic_timedwait(&radv_ps5_kick_wanted, &radv_ps5_kick_lock, &until);
++            }
++            continue;
++         }
++         p_atomic_inc(&radv_ps5_stats.rescues);
++      }
+       radv_ps5_kick_pending = false;
++      /* The suspend point follows every deferred submission of every queue. */
++      for (; radv_ps5_kick_deferred; radv_ps5_kick_deferred = radv_ps5_kick_deferred->next_deferred)
++         p_atomic_set(&radv_ps5_kick_deferred->deferred, false);
+       mtx_unlock(&radv_ps5_kick_lock);
++      p_atomic_set(&radv_ps5_kick_suspending, 1);
+       const uint64_t started = os_time_get_nano();
+       const int32_t result = sceAgcSuspendPoint();
+-      p_atomic_add(&radv_ps5_submit_ns[2], os_time_get_nano() - started);
++      const uint64_t ended = os_time_get_nano();
++      p_atomic_set(&radv_ps5_kick_suspending, 0);
++      p_atomic_add(&radv_ps5_stats.suspend_ns, ended - started);
++      p_atomic_inc(&radv_ps5_stats.kicks);
+       if (result != 0)
+          fprintf(stderr, "radv/ps5: sceAgcSuspendPoint failed: 0x%08x\n", (unsigned)result);
+       mtx_lock(&radv_ps5_kick_lock);
+@@ -948,18 +1043,44 @@
+ static void
+ radv_ps5_kick_start(void)
+ {
++   const char *const mode = getenv("RADV_PS5_KICK");
++   if (mode && !strcmp(mode, "idle"))
++      radv_ps5_kick_mode = RADV_PS5_KICK_IDLE;
++   else if (mode && *mode && strcmp(mode, "always"))
++      fprintf(stderr, "radv/ps5: RADV_PS5_KICK=%s is neither always nor idle\n", mode);
++   const char *const rescue_us = getenv("RADV_PS5_KICK_RESCUE_US");
++   if (rescue_us && *rescue_us)
++      radv_ps5_kick_rescue_ns = strtoull(rescue_us, NULL, 10) * 1000;
++   fprintf(stderr, "radv/ps5: kick mode %s, rescue after %llu us\n",
++           radv_ps5_kick_mode == RADV_PS5_KICK_IDLE ? "idle" : "always",
++           (unsigned long long)(radv_ps5_kick_rescue_ns / 1000));
+    mtx_init(&radv_ps5_kick_lock, mtx_plain);
+-   cnd_init(&radv_ps5_kick_wanted);
++   u_cnd_monotonic_init(&radv_ps5_kick_wanted);
+    thrd_t thread;
+    if (thrd_create(&thread, radv_ps5_kick_body, NULL) == thrd_success)
+       thrd_detach(thread);
+ }
+ 
++void
++radv_ps5_kick_if_deferred(struct radv_ps5_kick_state *kick)
++{
++   call_once(&radv_ps5_kick_once, radv_ps5_kick_start);
++   if (radv_ps5_kick_mode != RADV_PS5_KICK_IDLE)
++      return;
++   /* Without the lock first: a queue wait asks on every pass of its spin. */
++   if (!p_atomic_read(&kick->deferred))
++      return;
++   mtx_lock(&radv_ps5_kick_lock);
++   if (kick->deferred && !radv_ps5_kick_pending) {
++      radv_ps5_kick_pending = true;
++      u_cnd_monotonic_signal(&radv_ps5_kick_wanted);
++   }
++   mtx_unlock(&radv_ps5_kick_lock);
++}
++
+ int
+-radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value)
++radv_ps5_submit(uint32_t *words, uint32_t count, struct radv_ps5_kick_state *kick, uint32_t marker_value)
+ {
+-   (void)marker;
+-   (void)marker_value;
+    const uint64_t started = os_time_get_nano();
+    radv_ps5_cpu_flush(words, (size_t)count * sizeof(uint32_t));
+    const uint64_t flushed = os_time_get_nano();
+@@ -967,25 +1088,58 @@
+       .words = words,
+       .word_count = count,
+    };
++   const bool kick_busy = p_atomic_read(&radv_ps5_kick_suspending) != 0;
+    int32_t result = sceAgcDriverSubmitDcb(&description);
+    const uint64_t submitted = os_time_get_nano();
+-   radv_ps5_submit_ns[0] += flushed - started;
+-   radv_ps5_submit_ns[1] += submitted - flushed;
++   p_atomic_add(&radv_ps5_stats.flush_ns, flushed - started);
++   p_atomic_add(&radv_ps5_stats.agc_ns, submitted - flushed);
++   if (kick_busy) {
++      p_atomic_inc(&radv_ps5_stats.agc_busy_calls);
++      p_atomic_add(&radv_ps5_stats.agc_busy_ns, submitted - flushed);
++   }
+    if (result != 0)
+       return result;
+    call_once(&radv_ps5_kick_once, radv_ps5_kick_start);
++   /* Idle mode: whether the GPU has run everything before these words. Every
++    * part of a split submission is tested against the sequence before the
++    * submission's (the marker moves only at the last part's end), so a later
++    * part kicks when the GPU had run everything before the submission and
++    * defers otherwise, as the first part does. */
++   bool kick_now = true;
++   uint32_t seen = 0;
++   if (radv_ps5_kick_mode == RADV_PS5_KICK_IDLE && kick) {
++      seen = radv_ps5_marker_read(kick->marker);
++      kick_now = radv_ps5_marker_reached(seen, marker_value - 1);
++   }
+    mtx_lock(&radv_ps5_kick_lock);
+-   radv_ps5_kick_pending = true;
+-   cnd_signal(&radv_ps5_kick_wanted);
++   if (kick_now) {
++      radv_ps5_kick_pending = true;
++      u_cnd_monotonic_signal(&radv_ps5_kick_wanted);
++   } else {
++      if (!kick->deferred) {
++         p_atomic_set(&kick->deferred, true);
++         kick->seen = seen;
++         kick->check_ns = submitted + radv_ps5_kick_rescue_ns;
++         kick->next_deferred = radv_ps5_kick_deferred;
++         radv_ps5_kick_deferred = kick;
++         u_cnd_monotonic_signal(&radv_ps5_kick_wanted);
++      }
++      kick->target = marker_value;
++   }
+    mtx_unlock(&radv_ps5_kick_lock);
+    return 0;
+ }
+ 
+ void
+-radv_ps5_submit_times(uint64_t times[3])
++radv_ps5_submit_stats(struct radv_ps5_submit_stats *stats)
+ {
+-   for (unsigned i = 0; i < 3; i++)
+-      times[i] = p_atomic_xchg(&radv_ps5_submit_ns[i], 0);
++   stats->flush_ns = p_atomic_xchg(&radv_ps5_stats.flush_ns, 0);
++   stats->agc_ns = p_atomic_xchg(&radv_ps5_stats.agc_ns, 0);
++   stats->suspend_ns = p_atomic_xchg(&radv_ps5_stats.suspend_ns, 0);
++   stats->kicks = p_atomic_xchg(&radv_ps5_stats.kicks, 0);
++   stats->agc_busy_calls = p_atomic_xchg(&radv_ps5_stats.agc_busy_calls, 0);
++   stats->agc_busy_ns = p_atomic_xchg(&radv_ps5_stats.agc_busy_ns, 0);
++   stats->rescues = p_atomic_xchg(&radv_ps5_stats.rescues, 0);
+ }
+ 
+ int
+@@ -1255,22 +1409,28 @@
+ }
+ 
+ int
+-radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value)
++radv_ps5_submit(uint32_t *words, uint32_t count, struct radv_ps5_kick_state *kick, uint32_t marker_value)
+ {
+    (void)words;
+    (void)count;
+    /* Nothing runs the words on a PC; the submission completes at once. */
+-   if (marker)
+-      *marker = marker_value;
++   if (kick)
++      *kick->marker = marker_value;
+    return 0;
+ }
+ 
+ void
+-radv_ps5_submit_times(uint64_t times[3])
++radv_ps5_submit_stats(struct radv_ps5_submit_stats *stats)
+ {
+-   times[0] = times[1] = times[2] = 0;
++   *stats = (struct radv_ps5_submit_stats){0};
+ }
+ 
++void
++radv_ps5_kick_if_deferred(struct radv_ps5_kick_state *kick)
++{
++   (void)kick;
++}
++
+ int
+ radv_ps5_set_tess_factor_ring(uint64_t va, uint32_t size)
+ {
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -519,13 +519,14 @@
+    radv_ps5_submit_window.copy_ns += copy_ns;
+    if (now - radv_ps5_submit_window.window_start < 10ull * 1000 * 1000 * 1000)
+       return;
+-   uint64_t times[3];
+-   radv_ps5_submit_times(times);
++   struct radv_ps5_submit_stats stats;
++   radv_ps5_submit_stats(&stats);
+    fprintf(stderr,
+            "radv/ps5 submissions: window count=%" PRIu64 " kwords=%" PRIu64 " claim_ms=%.1f copy_ms=%.1f flush_ms=%.1f"
+-           " agc_ms=%.1f suspend_ms=%.1f\n",
++           " agc_ms=%.1f suspend_ms=%.1f kicks=%u agc_busy_calls=%u agc_busy_ms=%.1f rescues=%u\n",
+            radv_ps5_submit_window.count, radv_ps5_submit_window.words / 1024, radv_ps5_submit_window.claim_ns / 1e6,
+-           radv_ps5_submit_window.copy_ns / 1e6, times[0] / 1e6, times[1] / 1e6, times[2] / 1e6);
++           radv_ps5_submit_window.copy_ns / 1e6, stats.flush_ns / 1e6, stats.agc_ns / 1e6, stats.suspend_ns / 1e6,
++           stats.kicks, stats.agc_busy_calls, stats.agc_busy_ns / 1e6, stats.rescues);
+    memset(&radv_ps5_submit_window, 0, sizeof(radv_ps5_submit_window));
+    radv_ps5_submit_window.window_start = now;
+ }
+@@ -667,7 +668,7 @@
+    for (unsigned i = 0; i < parts && submitted == 0; i++) {
+       const uint32_t start = *util_dynarray_element(&starts, uint32_t, i);
+       const uint32_t end = i + 1 < parts ? *util_dynarray_element(&starts, uint32_t, i + 1) : count;
+-      submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
++      submitted = radv_ps5_submit(words + start, end - start, &queue->kick, (uint32_t)seq);
+    }
+    util_dynarray_fini(&starts);
+    radv_ps5_note_submission(count, copy_start - claim_start, copy_end - copy_start);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -54,6 +54,8 @@
+    /* The marker the completion packets write, in its own buffer. */
+    struct radv_ps5_memory marker_memory;
+    volatile uint32_t *marker;
++   /* The kick thread's view of the queue (its marker is the one above). */
++   struct radv_ps5_kick_state kick;
+    /* Written under submit_lock (submitted) or atomically (completed). */
+    uint64_t submitted_seq;
+    uint64_t completed_seq;
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -43,6 +43,7 @@
+    queue->marker = (volatile uint32_t *)queue->marker_memory.cpu;
+    *queue->marker = 0;
+    radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
++   queue->kick.marker = queue->marker;
+    simple_mtx_init(&queue->submit_lock, mtx_plain);
+    mtx_init(&queue->sync_lock, mtx_plain);
+    u_cnd_monotonic_init(&queue->sync_cond);
+@@ -102,6 +103,10 @@
+       completed = radv_ps5_queue_poll(queue);
+       if (completed >= seq)
+          return true;
++      /* On every pass: submitted_seq is published before its words are
++       * submitted, so the submission waited for can defer its kick after the
++       * wait began. */
++      radv_ps5_kick_if_deferred(&queue->kick);
+       now = os_time_get_nano();
+       if (now >= abs_timeout_ns)
+          return false;
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -149,6 +149,7 @@
+          /* Everything waited for is submitted: the rest is the GPU's. */
+          mtx_unlock(&queue->sync_lock);
+          if (any) {
++            radv_ps5_kick_if_deferred(&queue->kick);
+             radv_ps5_sleep_us(100);
+          } else if (!radv_ps5_queue_wait_seq(queue, need, abs_timeout_ns)) {
+             return os_time_get_nano() >= abs_timeout_ns ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;

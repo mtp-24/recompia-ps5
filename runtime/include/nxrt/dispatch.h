@@ -52,16 +52,17 @@ enum : uint32_t { kHostCbCmdMem = 1u << 0 };              // NVN command-memory 
 uint32_t host_callback_flags();
 void host_callback_restore(uint32_t flags);
 
-// Phones: bumped whenever what an import call resolves to can change (import_cache_invalidate, hle_register, hle_mark_leaf,
-// hle_clear): host_import's per-context cache (abi_glue.cpp) drops what it holds. A template, so a build without the fact has none.
-template <bool kOn = facts::kPhone>
+// Where a thread_local access is a call (facts::kThreadLocalsSlow): bumped whenever what an import call resolves to can change
+// (import_cache_invalidate, hle_register, hle_mark_leaf, hle_clear, nxmodule_register, nxmodules_clear): host_import's per-context cache (abi_glue.cpp) drops what it
+// holds. A template, so a build without the fact has none.
+template <bool kOn = facts::kThreadLocalsSlow>
 std::atomic<uint32_t>& import_epoch() {
     static std::atomic<uint32_t> e{1};
     return e;
 }
 // Bumps import_epoch when it goes out of scope: declared after the lock that guards the change, so the bump comes after the change and
 // before the unlock (a thread that read the new epoch can only see the new table).
-template <bool kOn = facts::kPhone>
+template <bool kOn = facts::kThreadLocalsSlow>
 struct ImportEpochBump {
     ~ImportEpochBump() { if constexpr (kOn) import_epoch().fetch_add(1, std::memory_order_release); }
 };
@@ -71,5 +72,10 @@ struct ImportEpochBump {
 // 0xE0000001, handled by the crash handler).
 void dispatch_call(::Ctx* c, uint64_t addr);
 [[noreturn]] void trap(const char* what, uint64_t addr);   // logs "GUEST TRAP: what (0xaddr)" and raises 0xE0000001
+
+// A context no thread runs again (a guest thread's, when it exits) gives back the slot it holds in a per-context cache
+// (facts::kThreadLocalsSlow; nothing elsewhere), so the slot serves another context. Called on the thread that ran the context.
+void dispatch_ctx_release(const ::Ctx* c);   // the indirect-call cache (dispatch.cpp)
+void import_ctx_release(const ::Ctx* c);     // host_import's cache (abi_glue.cpp)
 
 }  // namespace nxrt

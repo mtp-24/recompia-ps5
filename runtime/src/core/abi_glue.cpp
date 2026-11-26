@@ -29,11 +29,14 @@ std::set<uint32_t> g_sysregs_seen;
 
 namespace nxrt {
 namespace {
-// Phones: host_import's per-context cache of import id -> (target, leaf handler). host_import resolved every call through the module
-// registry (import_resolve: two dependent loads) and asked whether the target is a leaf thunk (hle_leaf_fn: three more), about a million
-// calls a second outdoors (import_resolve + host_import 1.3 % of all samples on a Tensor G2 (Mali-G710)). A context claims a slot as dispatch.cpp's
-// cache does (a context runs on one thread at a time); entries are valid for one import_epoch(). A context whose slot another holds
-// takes the full path.
+// Where a thread_local access is a call (facts::kThreadLocalsSlow: phones, the PS5): host_import's per-context cache of import id ->
+// (target, leaf handler), and the import count (a thread_local) only on the non-leaf path. host_import resolved every call through the
+// module registry (import_resolve: two dependent loads) and asked whether the target is a leaf thunk (hle_leaf_fn: three more), about a
+// million calls a second outdoors (import_resolve + host_import 1.3 % of all samples on a Tensor G2 (Mali-G710)), and counted each. A
+// context claims a slot as dispatch.cpp's cache does (a context runs on one thread at a time) and keeps it until import_ctx_release
+// (a guest thread's, when the thread exits); entries are valid for one import_epoch(). A context whose slot another holds takes the full
+// path. An entry is not the context's own (an import id names the same target for every context, each entry carries its epoch), so the
+// next owner of a released slot keeps them: a context made later at the same address reads only what is still true.
 struct ImpEnt {
     uint32_t id, epoch;
     uint64_t target;
@@ -43,17 +46,27 @@ struct alignas(64) ImpCache {
     std::atomic<const ::Ctx*> owner{nullptr};
     ImpEnt e[1024]{};
 };
-template <bool kOn = facts::kPhone>
-ImpCache* imp_cache(const ::Ctx* c) {
+template <bool kOn = facts::kThreadLocalsSlow>
+[[gnu::always_inline]] inline ImpCache& imp_cache_slot(const ::Ctx* c) {
     constinit static ImpCache slots[256];   // zero: in .bss; 24 KiB per slot, touched by the contexts that import
-    ImpCache& s = slots[(reinterpret_cast<uintptr_t>(c) * 0x9E3779B97F4A7C15ull) >> 56];
+    return slots[(reinterpret_cast<uintptr_t>(c) * 0x9E3779B97F4A7C15ull) >> 56];
+}
+template <bool kOn = facts::kThreadLocalsSlow>
+ImpCache* imp_cache(const ::Ctx* c) {
+    ImpCache& s = imp_cache_slot(c);
     const ::Ctx* o = s.owner.load(std::memory_order_relaxed);
     if (o == c) return &s;
-    if (o == nullptr && s.owner.compare_exchange_strong(o, c, std::memory_order_relaxed)) return &s;
+    // acquire: a released slot's entries were written by the thread that released it (import_ctx_release, release)
+    if (o == nullptr && s.owner.compare_exchange_strong(o, c, std::memory_order_acquire, std::memory_order_relaxed)) return &s;
     return nullptr;
 }
+template <bool kOn = facts::kThreadLocalsSlow>
+void imp_cache_release(const ::Ctx* c) {
+    const ::Ctx* o = c;   // only a slot this context holds: one another context holds stays with it
+    imp_cache_slot(c).owner.compare_exchange_strong(o, nullptr, std::memory_order_release, std::memory_order_relaxed);
+}
 // Everything but a cached leaf call, out of line, so that the hit path needs no stack frame (a leaf thunk is then a tail call).
-template <bool kOn = facts::kPhone>
+template <bool kOn = facts::kThreadLocalsSlow>
 [[gnu::noinline]] void host_import_slow(::Ctx* c, uint32_t import_id, ImpEnt* e, uint32_t ep) {
     uint64_t target;
     HleFn leaf;
@@ -86,8 +99,8 @@ template <bool kOn = facts::kPhone>
     c->import_id = saved_id;
     c->import_from = saved_from;
 }
-template <bool kOn = facts::kPhone>
-[[gnu::always_inline]] inline void host_import_phone(::Ctx* c, uint32_t import_id) {
+template <bool kOn = facts::kThreadLocalsSlow>
+[[gnu::always_inline]] inline void host_import_cached(::Ctx* c, uint32_t import_id) {
     const uint32_t ep = import_epoch().load(std::memory_order_acquire);
     ImpCache* ic = imp_cache(c);
     ImpEnt* e = ic ? &ic->e[(import_id * 0x9E3779B1u) >> 22] : nullptr;
@@ -95,6 +108,10 @@ template <bool kOn = facts::kPhone>
     return host_import_slow(c, import_id, e, ep);
 }
 }  // namespace
+
+void import_ctx_release(const ::Ctx* c) {
+    if constexpr (facts::kThreadLocalsSlow) imp_cache_release(c);
+}
 }  // namespace nxrt
 
 extern "C" {
@@ -105,16 +122,16 @@ void call_indirect(Ctx* c, uint64_t addr) { nxrt::dispatch_call(c, addr); }
 // module. The registry (nxmodule.cpp) names the import and finds its target: a function another lifted module defines, else the HLE
 // handler or logging stub of that name.
 void host_import(Ctx* c, uint32_t import_id) {
-    if constexpr (nxrt::facts::kPhone) return nxrt::host_import_phone(c, import_id);
+    if constexpr (nxrt::facts::kThreadLocalsSlow) return nxrt::host_import_cached(c, import_id);
     const uint64_t target = nxrt::import_resolve(import_id);
     if (!target) {
         char what[96];
         snprintf(what, sizeof what, "host_import with an unknown import id (module %u, symbol %u)", NX_IMPORT_MODULE(import_id), NX_IMPORT_SYM(import_id));
         nxrt::trap(what, import_id);
     }
-    // Phones count the non-leaf imports only (below): the count is a statistic, and each count is a thread_local access, which in the
-    // dlopened Android library is a call of the TLSDESC resolver (leaf calls: about a million a second outdoors).
-    if constexpr (!nxrt::facts::kPhone) nxrt::detail::count_import();
+    // Every import is counted here; where a thread_local access is a call, host_import_cached (above) counts only the non-leaf ones
+    // (host_import_slow): the count is a statistic (leaf calls: about a million a second outdoors).
+    nxrt::detail::count_import();
     if (nxrt::HleFn leaf = nxrt::hle_leaf_fn(target)) {   // strlen and friends: tens of millions of calls in a boot, no bookkeeping
         if (nxrt::diag::census::on()) [[unlikely]] {   // [diag] hle_census: a leaf thunk is counted here (it never reaches dispatch_call)
             nxrt::diag::census::Scope scope(nxrt::diag::census::key(nxrt::diag::census::kHle, static_cast<uint32_t>((target - nxrt::mem::kHleBase) / 16)));
@@ -125,7 +142,6 @@ void host_import(Ctx* c, uint32_t import_id) {
     }
     // Only the id is stored: resolving the name here cost a module lookup on every non-leaf import call (thousands a frame), and
     // only a freeze or crash report ever reads it (diag/watchdog.cpp, which resolves it then).
-    if constexpr (nxrt::facts::kPhone) nxrt::detail::count_import();
     const uint32_t saved_id = c->import_id;
     const uint64_t saved_from = c->import_from;
     c->import_id = import_id;

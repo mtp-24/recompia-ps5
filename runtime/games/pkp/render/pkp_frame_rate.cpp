@@ -57,6 +57,7 @@ bool event_hold(State& s) {
         if (FrameLimiter* lim = play::limiter()) {
             lim->set_max_fps(want ? kGameMaxFps : 0.0);
             extras::lowlat_note_cap(lim->effective_fps());
+            extras::scene_auto_note_cap(lim->effective_fps());   // the scene resolution judges the held 60's frame, not a 120 Hz one
         }
         if (want) {
             s.hold_start_ns = now;

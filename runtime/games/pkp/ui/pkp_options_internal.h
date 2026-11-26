@@ -8,6 +8,7 @@
 //   pkp_options_time.cpp   the Time and Events tabs: their rows, the event list and the game clock
 //   pkp_options_mods.cpp   the Mods tab: the Modtopia mods of the mods host (nxrt/mods.h)
 //   pkp_options_items.cpp  the Items tab: the item editor's screen (pkp_item_edit.h)
+//   pkp_options_saves.cpp  our rows on the game's Game tab: a new game, or an archived save back (the runtime's save archive)
 //   pkp_options_icons.cpp  the icons of our tabs in the tab bar
 #pragma once
 #include <cstddef>
@@ -48,7 +49,7 @@ struct Row {
     settings::Key key = settings::Key::Count;
     double unit = 0;
     CaptureClient* capture = nullptr;     // a capture row (capture_row below): moving it captures a key for this client
-    bool (*shown)() = nullptr;            // null: always on its tab; else asked once when the tab is made (when(), below)
+    bool (*shown)() = nullptr;            // null: always on its tab; else asked each time the tab opens (when(), below)
     uint8_t (*choices_now)() = nullptr;   // a choice row whose count depends on the machine: the first choices_now() of its names (with_choices, below)
 };
 

@@ -298,6 +298,10 @@ static inline void fcmp(Ctx *c, double a, double b) {
 
 static inline uint32_t ror32(uint32_t v, unsigned n) { n &= 31; return n ? (v >> n) | (v << (32 - n)) : v; }
 static inline uint64_t ror64(uint64_t v, unsigned n) { n &= 63; return n ? (v >> n) | (v << (64 - n)) : v; }
+// FreeBSD's <sys/endian.h> (the PS5's libc, reached through <sys/types.h>) defines bswap16/32/64 as macros; these are the lifter's own
+// functions. A later expansion of the macro computes the same value.
+#undef bswap32
+#undef bswap64
 static inline uint32_t bswap32(uint32_t v) { return __builtin_bswap32(v); }
 static inline uint64_t bswap64(uint64_t v) { return __builtin_bswap64(v); }
 static inline uint64_t rev32_64(uint64_t v) { return ((uint64_t)bswap32((uint32_t)(v >> 32)) << 32) | bswap32((uint32_t)v); }

@@ -68,7 +68,7 @@ const SyncCfg& sync_cfg() {
                     static_cast<long long>(c.spin_ns / 1000));
         else
             NXLOG_I("kernel", "guest waits: on a condition variable with the kernel lock ([kernel] sync_wait = %s%s)", m.c_str(),
-                    want ? ": this ntdll has no RtlWaitOnAddress" : "");
+                    want ? ": the host has no wait on an address" : "");
         return c;
     }();
     return cfg;

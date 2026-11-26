@@ -2,6 +2,7 @@
 // Game layer: who the game is, what its files are called, its factory controls.ini and its [pkp] keys (nxrt/game.h Info). Pure
 // data, no runtime, so the factory settings can be read without linking the rest.
 #include "core/pkp_game.h"
+#include "core/pkp_save_files.h"
 
 #include <iterator>
 
@@ -113,6 +114,7 @@ const game::Info& data_info() {
         g.game_ini = "pkp.ini";
         g.shader_pack = "shader_cache.pkpshc";
         g.save_folder = "PokopiaRecompPC";
+        g.save_world_files = save_files::kWorldFiles;
         // 2.0.1a (update 655360) merged over the base game: 36 files, 8 folders, 7,246,052,773 bytes in every complete dump seen in the issue
         // logs (#44, #47, #49, #69, #76, #95, #119). Keep in step with game-build/release_b/dump_hashes.json "romfs".
         g.romfs_min_files = 36;

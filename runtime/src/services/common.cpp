@@ -15,6 +15,7 @@
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/notices.h"
 #include "nxrt/services.h"
 #include "nxrt/text.h"
 #include "services_internal.h"
@@ -272,6 +273,18 @@ TitleProfile game_defaults() {
     return p;
 }
 
+// A Switch account's nickname: at most 10 characters (the console's own limit, which games are made for) in the 0x20 bytes of ProfileBase
+// (acc.cpp) with room for the NUL after them. A PS5 user name has up to 16 characters: cut at a character's boundary.
+std::string account_nickname(const std::string& name) {
+    constexpr size_t kChars = 10, kBytes = 0x1F;
+    size_t end = 0, chars = 0;
+    while (end < name.size() && end < kBytes) {
+        if ((static_cast<uint8_t>(name[end]) & 0xC0) != 0x80 && chars++ == kChars) break;
+        ++end;
+    }
+    return name.substr(0, text::utf8_cut(name, end));
+}
+
 TitleProfile load_profile() {
     TitleProfile p = game_defaults();
     const uint64_t game_owner = p.save_data_owner_id;      // 0: the save data owner is the program id
@@ -325,6 +338,9 @@ TitleProfile load_profile() {
         p.user_uid_hi = hi;
         p.user_uid_lo = lo;
     }
+    // A console user (the PS5): the account carries their name. Their saves are their own through save_dir().
+    if (const ConsoleUser& u = console_user(); u.known && !u.name.empty() && config_get_str("account", "nickname", "").empty())
+        p.user_nickname = account_nickname(u.name);
     return p;
 }
 
@@ -403,7 +419,41 @@ const std::vector<AddOnContent>& add_on_contents() {
     return list;
 }
 
+namespace {
+constexpr const char* kNoUserFolder = "no-user";   // save_dir() when the host has console users and the started one could not be read
+}  // namespace
+
+const ConsoleUser& console_user() {
+    static const ConsoleUser u = [] {
+        ConsoleUser c;
+#if !defined(_WIN32)
+        c.users = kNxosConsoleUsers;
+        c.known = c.users && nxos_console_user(&c.id, &c.name);
+        if (c.known) NXLOG_I("services", "console user %u (%s): saves in %s", c.id, c.name.c_str(), (save_base_dir() + "/" + std::to_string(c.id)).c_str());
+#endif
+        // Never the base folder: a save made there would be taken by the next user who starts without saves of their own (fs_adopt.cpp),
+        // and the save list (fs.cpp collect_saves) would walk every user's folder.
+        if (c.users && !c.known) {
+            const std::string dir = save_base_dir() + "/" + kNoUserFolder;
+            NXLOG_E("services", "the console user who started the title could not be read: this run's saves are in %s, apart from every user's", dir.c_str());
+            notices::post("console user", "Saves: the console user could not be read, so this run does not use your saves. Close the game and start it again.", 20.0);
+        }
+        return c;
+    }();
+    return u;
+}
+
 std::string save_dir() {
+    const ConsoleUser& u = console_user();
+    if (!u.users) return save_base_dir();
+    return save_base_dir() + "/" + (u.known ? std::to_string(u.id) : std::string(kNoUserFolder));
+}
+
+bool user_save_folder(const std::string& name) {
+    return name == kNoUserFolder || (!name.empty() && std::all_of(name.begin(), name.end(), [](unsigned char c) { return c >= '0' && c <= '9'; }));
+}
+
+std::string save_base_dir() {
     std::string d = config_get_str("fs", "save_dir", "");
 #if !defined(_WIN32)
     // A configured Windows path would split differently in std::filesystem (backslash is a literal character) and in the

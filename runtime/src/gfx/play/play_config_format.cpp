@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Play mode: the settings file writer (format_settings): the sections in the table's order, each fixed key by its row
 // (play_config_table.h); [padmap], [switch] and [bindings.*] are written here. The file format is described in play_types.h.
+#include <algorithm>
 #include <string>
+#include <vector>
 
 #include "nxrt/game.h"
 #include "play_config_internal.h"
@@ -51,6 +53,75 @@ std::string format_settings(const Settings& s) {
             if (b.ms != 0) o += " " + std::to_string(b.ms);
             o += "\n";
         }
+    }
+    return o;
+}
+
+std::string format_settings_sparse(const Settings& s, const Settings& factory) {
+    // Both canonical texts, cut into sections: a section's line stays when the factory's same section does not have it word for word.
+    struct Section {
+        std::string head;
+        std::vector<std::string> lines;
+    };
+    auto sections = [](const std::string& text, std::string* preamble) {
+        std::vector<Section> out;
+        size_t at = 0;
+        while (at < text.size()) {
+            size_t end = text.find('\n', at);
+            if (end == std::string::npos) end = text.size();
+            const std::string line = text.substr(at, end - at);
+            at = end + 1;
+            if (line.empty()) continue;
+            // A header is "[name]"; a binding of the [ key ("[ = act") is not one.
+            if (line[0] == '[' && line.back() == ']' && line.find('=') == std::string::npos) out.push_back(Section{line, {}});
+            else if (out.empty()) *preamble += line + "\n";
+            else out.back().lines.push_back(line);
+        }
+        return out;
+    };
+    std::string preamble, unused;
+    const std::vector<Section> mine = sections(format_settings(s), &preamble), base = sections(format_settings(factory), &unused);
+    auto base_of = [&](const std::string& head) -> const Section* {
+        for (const Section& b : base)
+            if (b.head == head) return &b;
+        return nullptr;
+    };
+    bool bindings_differ = false;   // the [bindings.*] sections go together: any of them present means the file holds them all
+    for (const Section& m : mine) {
+        if (m.head.compare(0, 10, "[bindings.") != 0) continue;
+        const Section* b = base_of(m.head);
+        if (!b || b->lines != m.lines) bindings_differ = true;
+    }
+    std::string o = preamble;
+    for (const Section& m : mine) {
+        const bool bindings = m.head.compare(0, 10, "[bindings.") == 0;
+        std::vector<std::string> keep;
+        if (bindings) {
+            if (!bindings_differ) continue;
+            keep = m.lines;
+        } else if (m.head == "[meta]") {
+            keep = m.lines;   // the revisions the migrations go by
+        } else {
+            const Section* b = base_of(m.head);
+            auto differs = [&](const std::string& l) { return !b || std::find(b->lines.begin(), b->lines.end(), l) == b->lines.end(); };
+            auto key_of = [](const std::string& l) { return l.substr(0, l.find(" = ")); };
+            const std::string section = m.head.substr(1, m.head.size() - 2);
+            for (const std::string& l : m.lines) {
+                // A row with a fallback (right_deadzone takes deadzone's value when the file has only deadzone) is kept whenever its source is,
+                // or reading the file back would copy the source's value onto it.
+                bool keep_line = differs(l);
+                const int row = keep_line ? -1 : find_setting(section, key_of(l));
+                if (row >= 0 && settings_table()[static_cast<size_t>(row)].fallback) {
+                    const std::string from = settings_table()[static_cast<size_t>(row)].fallback;
+                    for (const std::string& other : m.lines)
+                        if (key_of(other) == from && differs(other)) keep_line = true;
+                }
+                if (keep_line) keep.push_back(l);
+            }
+        }
+        if (keep.empty() && !bindings) continue;
+        o += "\n" + m.head + "\n";
+        for (const std::string& l : keep) o += l + "\n";
     }
     return o;
 }

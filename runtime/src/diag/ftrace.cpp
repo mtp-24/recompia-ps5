@@ -121,8 +121,18 @@ void flush_locked() {
     flush_events();
 }
 
+std::atomic<int64_t> g_after_s{0};   // [prof] trace_after_s: recording starts this long after the trace opens (0: at once)
+
 void writer_main() {
     log_set_thread_name("ftrace-writer");
+    // A delayed start: the zones stay off (one relaxed load each) until the delay has passed, so a long run's event array is spent on
+    // the part being measured, not on loading (a world's first minute fills millions of texture registrations).
+    // stop() turns g_on off only after this thread has been joined, so turning it on here cannot outlast the trace.
+    for (int64_t ms = g_after_s.load() * 1000; ms > 0 && !g_stop.load(); ms -= 100) Sleep(100);
+    if (!g_stop.load() && g_after_s.load() > 0) {
+        g_on.store(true);
+        NXLOG_I("prof", "frame trace: recording from now ([prof] trace_after_s %lld)", static_cast<long long>(g_after_s.load()));
+    }
     while (!g_stop.load()) {
         for (int i = 0; i < 10 && !g_stop.load(); ++i) Sleep(100);
         {
@@ -335,11 +345,19 @@ void frame() {
     g_last_frame.store(t);
 }
 
+namespace {
+// The one reader of each key: start_from_config and stall_dumps_configured (asked as threads register, before the trace starts).
+std::string trace_key() { return config_get_str("prof", "trace", ""); }
+int64_t stall_ms_key() { return config_get_int("prof", "stall_ms", 0); }
+}  // namespace
+
+bool stall_dumps_configured() { return stall_ms_key() > 0 && !trace_key().empty(); }
+
 void start_from_config() {
     split_init();
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_started) return;
-    const std::string path = config_get_str("prof", "trace", "");
+    const std::string path = trace_key();
     if (path.empty()) return;
     g_cap = static_cast<size_t>(config_get_int("prof", "trace_events", 6000000));
     g_ev = static_cast<Ev*>(VirtualAlloc(nullptr, g_cap * sizeof(Ev), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -348,20 +366,25 @@ void start_from_config() {
     if (!g_file) { VirtualFree(g_ev, 0, MEM_RELEASE); g_ev = nullptr; return; }
     g_started = true;
     tsc_init();
-    g_on.store(true);
+    g_after_s.store(std::max<int64_t>(0, config_get_int("prof", "trace_after_s", 0)));
+    if (g_after_s.load() == 0) g_on.store(true);   // else the writer turns it on after the delay
     g_writer = std::thread(writer_main);
-    if (const int64_t sm = config_get_int("prof", "stall_ms", 0); sm > 0) {
+    if (const int64_t sm = stall_ms_key(); sm > 0) {
         g_stall_ms.store(static_cast<uint32_t>(sm));
         g_sampler = std::thread(sampler_main, path + ".stacks");
     }
-    NXLOG_I("prof", "frame trace on: %s (%zu events)", path.c_str(), g_cap);
+    if (g_after_s.load() == 0) NXLOG_I("prof", "frame trace on: %s (%zu events)", path.c_str(), g_cap);
+    else NXLOG_I("prof", "frame trace open: %s (%zu events), recording starts in %lld s ([prof] trace_after_s)", path.c_str(), g_cap,
+                 static_cast<long long>(g_after_s.load()));
 }
 
 void stop() {
     if (!g_started) return;
-    g_on.store(false);
+    // g_on goes off after the writer has been joined: the writer turns it on after a delayed start ([prof] trace_after_s), and turned
+    // off first it could be turned on again between the two stores, recording into a buffer nobody writes out.
     g_stop.store(true);
     if (g_writer.joinable()) g_writer.join();
+    g_on.store(false);
     if (g_sampler.joinable()) g_sampler.join();
     std::lock_guard<std::mutex> lk(g_mu);
     flush_locked();

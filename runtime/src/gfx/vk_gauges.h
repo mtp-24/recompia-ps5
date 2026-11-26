@@ -29,6 +29,12 @@ nxrt::GaugeCounter& vk_gauge_swapchains();              // vk.swapchains        
 nxrt::GaugeCounter& vk_gauge_memory_allocs();           // vk.memory_allocs     VkDeviceMemory from vkAllocateMemory (not VMA's own blocks)
 nxrt::GaugeCounter& vk_gauge_memory_bytes();            // vk.memory_bytes      bytes of those allocations
 
+// Image census (gauges census.img.*): bytes of every image Device::create_image made, by what it holds. An image counts as Other until its
+// owner names its class (an NVN texture: by its guest format and flags). ASTC images also count the bytes they would take as BC7, the format
+// a GPU without ASTC gets them in (4x4 blocks of 16 bytes).
+enum class ImageClass : uint8_t { Other = 0, Astc, Bc, Plain, Target, Count };
+void vk_census_image_class(VkImage img, ImageClass c);
+
 namespace gfx {
 // Memory guard discount (vk_device.cpp). The heap whose usage the guard subtracts from the process commit: the largest device-local heap of a
 // discrete GPU; on other GPUs only a device-local heap that no host-visible memory type uses. -1: subtract nothing.

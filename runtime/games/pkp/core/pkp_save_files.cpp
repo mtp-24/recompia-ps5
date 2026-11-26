@@ -12,6 +12,8 @@
 
 #include "nxrt/services.h"
 
+#include <windows.h>   // localtime_s (on POSIX the shim's)
+
 namespace nxrt::games::pkp::save_files {
 
 namespace stdfs = std::filesystem;
@@ -57,11 +59,7 @@ bool copy_account(const char* folder, size_t keep, stdfs::path* where, std::stri
     char stamp[32];
     const std::time_t now = std::time(nullptr);
     std::tm tmv{};
-#ifdef _WIN32
-    localtime_s(&tmv, &now);
-#else
-    localtime_r(&now, &tmv);
-#endif
+    localtime_s(&tmv, &now);   // the POSIX shim's follows the console's zone on the PS5
     std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tmv);
     const stdfs::path copies = save_dir() / folder;
     const stdfs::path dir = copies / stamp;

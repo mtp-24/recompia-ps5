@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "nxrt/game.h"
+#include "nxrt/host_device.h"
 
 namespace nxrt::play {
 namespace cfg {
@@ -209,12 +210,21 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
 using namespace cfg;
 
 bool parse_settings(const std::string& text, Settings* out, std::string* err, std::vector<std::string>* warnings) {
+    // A machine whose file is sparse (nxrt/host_device.h host_profile) leaves out what equals its factory settings: those fill the gaps.
+    // Elsewhere a key the file lacks takes the built-in value, as it always has.
     Settings s = builtin_settings();
+    if (host_profile().sparse_settings) {
+        s = default_settings();
+        s.defaults_rev = 0;   // the revisions are the file's own: 0 when it has no [meta], as on any machine
+        s.display_rev = 0;
+        s.tuning_rev = 0;
+    }
     std::string perr;
     if (!parse_onto(text, &s, &perr, warnings, true)) {
         if (err) *err = perr;
         return false;
     }
+    apply_fixed_tuning_revision(&s);   // a machine with fixed tuning only (play_config_migrate.cpp)
     *out = s;
     return true;
 }

@@ -14,6 +14,12 @@ include_guard(GLOBAL)
 if(ANDROID AND NOT DEFINED NXRT_GUEST_BASE)
     set(NXRT_GUEST_BASE 0x1000000000)
 endif()
+# PS5 (cmake/ps5_toolchain.cmake's PS5): the same base. 64 to 128 GiB is clear in a title: the platform heap reserves from 128 GiB
+# (ps5platform/heap.h PS5_HEAP_HINT) and the Vulkan driver's device memory lies at 256 to 512 GiB. Pit Stop's guest held it on a console
+# and the M1.5 probe backed an 8 GiB section there (docs/ps5/GATES.md).
+if(PS5 AND NOT DEFINED NXRT_GUEST_BASE)
+    set(NXRT_GUEST_BASE 0x1000000000)
+endif()
 if(DEFINED NXRT_GUEST_BASE)
     add_compile_definitions(NXRT_GUEST_BASE=${NXRT_GUEST_BASE}ull)
     set(NX_GUEST_BASE ${NXRT_GUEST_BASE})

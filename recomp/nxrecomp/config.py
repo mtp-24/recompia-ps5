@@ -54,6 +54,14 @@ class GameConfig:
     #            or a caller can read it; after a call only the registers that may be read again are loaded
     reg_locals = 'off'
 
+    # the vector registers v0..v31 in C locals as well (locals.py, locals_vec.py; with any reg_locals mode but 'off'; `nxrecomp
+    # lift --vec-locals` overrides it for one run):
+    #   'off'    they stay in the Ctx (c->v[n]): the lifted text is exactly what it is without this switch
+    #   'on'     locals vN, synced with the Ctx where the X registers are (calls, returns, tail exits, the runtime)
+    #   'check'  'on', and at every sync each vector local taken to equal the Ctx is compared with it (a trap on a
+    #            difference, counts on stderr: locals.h nx_vcheck); a test build
+    vec_locals = 'off'
+
     # spin loops (spin.py): their head also calls nx_spin_hint(2), the runtime's spin hook (`lift --spin-yield` turns it on too).
     # Their loads are lifted as poll loads either way.
     spin_yield = False
@@ -67,6 +75,17 @@ def reg_locals_mode(cfg, override=None):
     mode = override or cfg.reg_locals
     if mode not in REG_LOCALS:
         raise ValueError('reg_locals: %r is not one of %s' % (mode, ' / '.join(REG_LOCALS)))
+    return mode
+
+
+VEC_LOCALS = ('off', 'on', 'check')
+
+
+def vec_locals_mode(cfg, override=None):
+    """The vector locals mode of one lift: `override` (lift --vec-locals) if given, else the game config's vec_locals; checked."""
+    mode = override or cfg.vec_locals
+    if mode not in VEC_LOCALS:
+        raise ValueError('vec_locals: %r is not one of %s' % (mode, ' / '.join(VEC_LOCALS)))
     return mode
 
 

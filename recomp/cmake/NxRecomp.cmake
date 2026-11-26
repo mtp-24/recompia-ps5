@@ -50,6 +50,7 @@ set(NX_PYTHON "${_nx_default_python}" CACHE FILEPATH "Python with the nxrecomp r
 set(NX_OPT "" CACHE STRING "optimisation flag of the lifted code (clang-cl syntax); empty: nxrecomp/compile_flags.py CLANG_CL_OPT")
 option(NX_SPIN_YIELD "spin-loop heads of the lifted code call nx_spin_hint(2) (nxrecomp/spin.py; lift --spin-yield)" OFF)
 set(NX_LOCALS "$ENV{NX_LOCALS}" CACHE STRING "guest registers and flags in C locals: off / exact / aapcs / lean (nxrecomp/locals.py; lift --locals); empty: the game config's reg_locals")
+set(NX_VEC_LOCALS "$ENV{NX_VEC_LOCALS}" CACHE STRING "the vector registers in C locals too: off / on / check (lift --vec-locals); empty: the game config's vec_locals")
 option(NX_USE_LAUNCHER "wrap lifted-code compiles in cmake/nx_cc_launcher.py (time-limit fallback to optnone / -O0)" OFF)
 
 file(GLOB NX_LIFTER_SOURCES CONFIGURE_DEPENDS
@@ -187,6 +188,9 @@ function(nxrecomp_add_module target)
   endif()
   if(NX_LOCALS)
     list(APPEND extra --locals ${NX_LOCALS})
+  endif()
+  if(NX_VEC_LOCALS)
+    list(APPEND extra --vec-locals ${NX_VEC_LOCALS})
   endif()
   set(outs "${A_OUTDIR}/funcs.h" "${A_OUTDIR}/module_${A_NAME}.cpp")
   set(shard_srcs "")

@@ -202,24 +202,43 @@ std::string absolute_utf8(const std::string& p) {
 }
 
 // [boot] press = "A@12,A@20:500,PLUS@30,A#1500": scripted controller presses on player 1 (button@seconds-after-start[:hold ms, default 300]).
+// LSUP, LSDOWN, LSLEFT and LSRIGHT tilt the left stick fully that way for the hold instead (a menu that reads the stick, not the d-pad).
 // "A#1500:300" is keyed to the NVN back end's presented-frame count instead of seconds: a loaded machine plays the same sequence.
-struct ScriptedPress { uint64_t bit; double at; int hold_ms; bool by_frame = false; };
+// [boot] press_until_stage = NAME: no press once that start-up stage is reached (nxrt/diag.h), so presses that get a run to a screen
+// stop there.
+struct ScriptedPress { uint64_t bit; double at; int hold_ms; bool by_frame = false; int stick_x = 0, stick_y = 0; };
 std::shared_ptr<nxrt::hid::ManualInputSource> g_pad;
 std::vector<ScriptedPress> g_presses;
+std::string g_press_until;
 DWORD WINAPI press_thread(LPVOID) {
     const ULONGLONG t0 = GetTickCount64();
+    const auto stop = [] {
+        if (g_press_until.empty() || !nxrt::boot_stage_reached(g_press_until.c_str())) return false;
+        NXLOG_I("boot", "scripted presses end: the stage '%s' is reached ([boot] press_until_stage)", g_press_until.c_str());
+        return true;
+    };
     for (const ScriptedPress& p : g_presses) {
         if (p.by_frame) {
             while (!nxrt::nvn::backend_installed() || nxrt::nvn::backend_stats().presents < static_cast<uint64_t>(p.at)) Sleep(20);
+            if (stop()) return 0;
             NXLOG_I("boot", "scripted press at present %.0f (%.1f s)", p.at, (GetTickCount64() - t0) / 1000.0);
         } else {
             const ULONGLONG due = t0 + static_cast<ULONGLONG>(p.at * 1000);
             for (ULONGLONG now = GetTickCount64(); now < due; now = GetTickCount64()) Sleep(static_cast<DWORD>(due - now > 50 ? 50 : due - now));
+            if (stop()) return 0;
             NXLOG_I("boot", "scripted press at %.1f s", p.at);
         }
-        g_pad->press(0, p.bit);
+        const auto tilt = [](int x, int y) {
+            nxrt::hid::InputSnapshot s = g_pad->get();
+            s.npad[0].left.x = x;
+            s.npad[0].left.y = y;
+            g_pad->set(s);
+        };
+        if (p.bit) g_pad->press(0, p.bit);
+        else tilt(p.stick_x, p.stick_y);
         Sleep(p.hold_ms);
-        g_pad->release(0, p.bit);
+        if (p.bit) g_pad->release(0, p.bit);
+        else tilt(0, 0);
     }
     return 0;
 }
@@ -241,7 +260,13 @@ void parse_presses(const std::string& spec) {
         const size_t colon = item.find(':', at);
         ScriptedPress sp{0, std::atof(item.c_str() + at + 1), colon == std::string::npos ? 300 : std::atoi(item.c_str() + colon + 1), by_frame};
         for (const auto& e : names) if (name == e.n) sp.bit = btn(e.b);
-        if (sp.bit) g_presses.push_back(sp);
+        static const struct { const char* n; int x, y; } sticks[] = {{"LSUP", 0, 32767}, {"LSDOWN", 0, -32767}, {"LSLEFT", -32767, 0}, {"LSRIGHT", 32767, 0}};
+        for (const auto& e : sticks)
+            if (name == e.n) {
+                sp.stick_x = e.x;
+                sp.stick_y = e.y;
+            }
+        if (sp.bit || sp.stick_x || sp.stick_y) g_presses.push_back(sp);
     }
 }
 
@@ -396,7 +421,10 @@ int main(int argc, char** argv) {
             if (exefs_given) exefs = absolute_utf8(exefs);
             if (ini) { ini_abs = absolute_utf8(ini); ini = ini_abs.c_str(); }
             if (logp) { log_abs = absolute_utf8(logp); logp = log_abs.c_str(); }
-            if (!SetCurrentDirectoryW(base.c_str())) die("cannot use the game folder %s", narrow_utf8(base).c_str());
+            if (!SetCurrentDirectoryW(base.c_str())) {
+                const std::string error = std::to_string(GetLastError());
+                die("cannot use the game folder %s (error %s)", narrow_utf8(base).c_str(), error.c_str());
+            }
             // One game (or one shader preparation) per game folder: two would write the same log, pipeline cache and saves. The name comes from
             // the folder's full path; NXRT_ALLOW_MULTIPLE=1 lifts the check for test rigs. Split screen's windows 2 to 4 (nxrt/split.h, set in
             // the environment by the launcher, read here before the config is) run from the same folder with a log, controls.ini and save
@@ -422,7 +450,7 @@ int main(int argc, char** argv) {
     nxrt::InitOptions opt;
     opt.ini_path = ini;
     opt.log_path = logp;
-    opt.cache_env = true;   // every _putenv above is done; nothing in the game process sets environment variables after this
+    opt.cache_env = true;   // every _putenv above is done; after this only the PS5 platform sets one the config never reads (platform_ps5.cpp)
     if (!nxrt::init(opt)) die("runtime start-up failed (address-space layout)");
     for (const auto& kv : boot_opts) nxrt::config_set("boot", kv.first.c_str(), kv.second.c_str());
     if (installed && !nxrt::config_has("fs", "romfs")) nxrt::config_set("fs", "romfs", "romfs");   // pkp.ini missing or without [fs]
@@ -439,6 +467,8 @@ int main(int argc, char** argv) {
 
     if (prepare) return prepare_shaders_main(prepare_if_needed, prepare_threads, prepare_programs);
 
+    // Start-up stages (nxrt/diag.h): one log line each with the host's memory, and the stage watchdog ([boot] stage_timeout_s).
+    nxrt::boot_stage("runtime");
     check_romfs();
 
     bool play_started = false;
@@ -451,9 +481,10 @@ int main(int argc, char** argv) {
             const bool headless = gfxmode != "window";
             nxrt::play::DisplayConfig disp;
             if (!headless) {
-                disp = nxrt::play::display();       // controls.ini: window size, present mode, frame cap
+                disp = nxrt::play::display();       // controls.ini: window size, present mode, frame cap, the output's refresh
                 nxrt::platform::InitOptions po;
                 po.place_windows = disp.places_window;
+                po.refresh_hz = disp.refresh_rate;
                 nxrt::platform::init(po);
                 nxrt::platform::WindowDesc wd;
                 wd.title = nxrt::game::info().product;
@@ -496,6 +527,7 @@ int main(int argc, char** argv) {
         po.overlay = false;
         nxrt::play::start(po);
     }
+    nxrt::boot_stage("graphics");
 
     // 1. map ([fs] exefs is a folder or a .nup package: the modules are then read from the package)
     nxrt::nup::Content pkg;
@@ -529,6 +561,8 @@ int main(int argc, char** argv) {
         if (!r.ok()) die("lifted module %s refused: %s", g.file, r.message.c_str());
     }
 
+    nxrt::boot_stage("exefs");
+
     // The game reaches NVN only through `nvnBootstrapLoader` (an import of main that the sdk defines: Nintendo's driver). The lifted PLT
     // stub of main calls host_import(), not the GOT that rtld fills, so the symbol is forced to the runtime's NVN front end here; the
     // sdk's own definition is also replaced in the call table for any indirect call that reaches it by address (debug note 120).
@@ -553,6 +587,7 @@ int main(int argc, char** argv) {
 
     if (const std::string spec = nxrt::config_get_str("boot", "press", ""); !spec.empty()) {
         parse_presses(spec);
+        g_press_until = nxrt::config_get_str("boot", "press_until_stage", "");
         g_pad = std::make_shared<nxrt::hid::ManualInputSource>();
         g_pad->connect(0, nxrt::hid::NpadStyle::FullKey);
         nxrt::hid::set_input_source(g_pad);
@@ -578,6 +613,7 @@ int main(int argc, char** argv) {
     ctx->x[1] = h;
     ctx->x[30] = 0;
     NXLOG_I("boot", "entering %s at 0x%llx (x1 = main thread handle 0x%x)", kModules[0].file, static_cast<unsigned long long>(entry), h);
+    nxrt::boot_stage("guest entry");   // next: the guest's loader relocates the modules, then "nvn bootstrap" (the NVN front end)
     nxrt::dispatch_call(ctx, entry);
 
     NXLOG_I("boot", "the entry function returned (x0 = 0x%llx): ending the process", static_cast<unsigned long long>(ctx->x[0]));

@@ -115,7 +115,7 @@ RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_vers
         return refuse(RegStatus::AbiMismatch, nx, "lifted against ABI version %u, this runtime implements version %u (re-lift the module)", abi_version, kAbiVersion);
     if (const char* why = validate(nx)) return refuse(RegStatus::Invalid, nx, "%s", why);
 
-    std::lock_guard<std::mutex> lk(g_lock);
+    std::lock_guard<std::mutex> lk(g_lock); ImportEpochBump<> bump;   // a new module can export what an import resolved to a stub before
     if (by_index(nx->index)) return refuse(RegStatus::DuplicateIndex, nx, "module index %u is already registered (%s)", nx->index, g_by_index[nx->index].load()->nx->name);
     for (size_t k = 0; k < g_count.load(); k++) {
         const NxModule* o = g_list[k].load()->nx;
@@ -170,7 +170,7 @@ std::vector<const NxModule*> nxmodules() {
 }
 
 void nxmodules_clear() {
-    std::lock_guard<std::mutex> lk(g_lock);
+    std::lock_guard<std::mutex> lk(g_lock); ImportEpochBump<> bump;   // every cached import target goes with the modules
     for (auto& s : g_by_index) s.store(nullptr);
     g_count.store(0);
     for (size_t k = 0; k < kMaxListed; k++) {

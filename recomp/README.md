@@ -54,7 +54,10 @@ environment variable of that name at configure time, passes `--locals`), and
   of the context at calls and returns, as AAPCS64 allows, and the lift log lists the flag reads where that could differ; `off`
   is the eager code. Between two sync points the context of a running thread is behind the locals, so a report that reads
   another thread's context shows its registers as of the last call. The player build takes the mode from the game config
-  (`PKP_LOCALS` overrides it for a test build) and keeps it in its build stamp.
+  (`PKP_LOCALS` overrides it for a test build) and keeps it in its build stamp. The pass is `locals.py` (plan, apply);
+  `locals_text.py` reads a statement's text, `locals_flow.py` holds the statement graph and its data flows,
+  `locals_rewrite.py` writes a statement on the locals, `locals_lean.py` is the module-wide flag summary of `lean`, and
+  `locals_vec.py` the vector registers.
 - `spin.py` finds busy-wait loops (a short backward branch whose loop only loads, computes and branches and carries nothing
   from one pass to the next) and lifts their loads as relaxed atomic loads (`rdp*`, `rdvp`, `nx::ld_poll`), so the compiler
   can neither hoist them nor drop the loop. `--spin-yield` (game config `spin_yield`) also calls `nx_spin_hint(2)` at each

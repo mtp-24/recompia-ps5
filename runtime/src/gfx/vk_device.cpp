@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <tuple>
+#include <unordered_map>
 
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
@@ -30,6 +31,11 @@
 #include "vk_work_track.h"   // phones: the replay's record of GPU work since its last full barrier
 #if defined(__APPLE__)
 #include <dlfcn.h>
+#endif
+#if defined(NXRT_PS5)
+// The console's Vulkan driver (RADV) is linked into the title whole (tools/ps5/ps5_link.py) and entered through its ICD entry
+// point: there is no loader to open.
+extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* name);
 #endif
 
 #include <vk_mem_alloc.h>
@@ -55,6 +61,91 @@ nxrt::GaugeCounter& vk_gauge_query_pools() { static nxrt::GaugeCounter g("vk.que
 nxrt::GaugeCounter& vk_gauge_swapchains() { static nxrt::GaugeCounter g("vk.swapchains"); return g; }
 nxrt::GaugeCounter& vk_gauge_memory_allocs() { static nxrt::GaugeCounter g("vk.memory_allocs"); return g; }
 nxrt::GaugeCounter& vk_gauge_memory_bytes() { static nxrt::GaugeCounter g("vk.memory_bytes"); return g; }
+
+namespace {
+struct ImgRec {
+    ImageClass cls = ImageClass::Other;
+    int64_t bytes = 0;      // the allocation's size
+    int64_t bc7 = 0;        // the size as BC7 (counted while the class is Astc)
+};
+struct ImgCensus {
+    std::mutex mu;
+    std::unordered_map<VkImage, ImgRec> live;
+    int64_t bytes[static_cast<int>(ImageClass::Count)] = {};
+    int64_t count[static_cast<int>(ImageClass::Count)] = {};
+    int64_t astc_bc7 = 0;
+};
+ImgCensus& img_census() { static ImgCensus* c = new ImgCensus; return *c; }   // leaked: the gauges read it until exit
+
+int64_t bc7_bytes(const VkImageCreateInfo& ci) {
+    int64_t n = 0;
+    for (uint32_t l = 0; l < ci.mipLevels; ++l) {
+        const uint64_t w = std::max(1u, ci.extent.width >> l), h = std::max(1u, ci.extent.height >> l), d = std::max(1u, ci.extent.depth >> l);
+        n += static_cast<int64_t>(((w + 3) / 4) * ((h + 3) / 4) * 16 * d);
+    }
+    return n * ci.arrayLayers;
+}
+
+void census_add(VkImage img, const VkImageCreateInfo& ci, int64_t bytes) {
+    ImgCensus& c = img_census();
+    ImgRec r;
+    r.bytes = bytes;
+    r.bc7 = bc7_bytes(ci);     // kept for every image: the class (named later) decides whether it counts (a GPU without ASTC makes them BC7)
+    std::lock_guard<std::mutex> lk(c.mu);
+    c.live[img] = r;
+    c.bytes[0] += r.bytes;
+    c.count[0] += 1;
+}
+
+void census_remove(VkImage img) {
+    ImgCensus& c = img_census();
+    std::lock_guard<std::mutex> lk(c.mu);
+    auto it = c.live.find(img);
+    if (it == c.live.end()) return;
+    const int k = static_cast<int>(it->second.cls);
+    c.bytes[k] -= it->second.bytes;
+    c.count[k] -= 1;
+    if (it->second.cls == ImageClass::Astc) c.astc_bc7 -= it->second.bc7;
+    c.live.erase(it);
+}
+
+int64_t census_read(int k, bool count) {
+    ImgCensus& c = img_census();
+    std::lock_guard<std::mutex> lk(c.mu);
+    return count ? c.count[k] : c.bytes[k];
+}
+
+nxrt::GaugeHook g_img_gauges[] = {
+    {"census.img.other_bytes", [] { return census_read(0, false); }},
+    {"census.img.astc_bytes", [] { return census_read(1, false); }},
+    {"census.img.bc_bytes", [] { return census_read(2, false); }},
+    {"census.img.plain_bytes", [] { return census_read(3, false); }},
+    {"census.img.target_bytes", [] { return census_read(4, false); }},
+    {"census.img.astc_as_bc7_bytes", [] { ImgCensus& c = img_census(); std::lock_guard<std::mutex> lk(c.mu); return c.astc_bc7; }},
+    {"census.img.other_count", [] { return census_read(0, true); }},
+    {"census.img.astc_count", [] { return census_read(1, true); }},
+    {"census.img.bc_count", [] { return census_read(2, true); }},
+    {"census.img.plain_count", [] { return census_read(3, true); }},
+    {"census.img.target_count", [] { return census_read(4, true); }},
+};
+}  // namespace
+
+void vk_census_image_class(VkImage img, ImageClass cls) {
+    ImgCensus& c = img_census();
+    std::lock_guard<std::mutex> lk(c.mu);
+    auto it = c.live.find(img);
+    if (it == c.live.end() || it->second.cls == cls) return;
+    ImgRec& r = it->second;
+    const int from = static_cast<int>(r.cls), to = static_cast<int>(cls);
+    c.bytes[from] -= r.bytes;
+    c.count[from] -= 1;
+    if (r.cls == ImageClass::Astc) c.astc_bc7 -= r.bc7;
+    r.cls = cls;
+    c.bytes[to] += r.bytes;
+    c.count[to] += 1;
+    if (r.cls == ImageClass::Astc) c.astc_bc7 += r.bc7;
+}
+
 
 }  // namespace nxrt
 
@@ -393,6 +484,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         } else if (volkInitialize() != VK_SUCCESS) {
             return fail("no Vulkan loader found (libvulkan.so)");
         }
+#elif defined(NXRT_PS5)
+        volkInitializeCustom(vk_icdGetInstanceProcAddr);
 #else
         if (volkInitialize() != VK_SUCCESS) return fail("no Vulkan loader found (vulkan-1.dll)");
 #endif
@@ -1154,6 +1247,7 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
     {   // very large images are worth a line: they decide the process' memory footprint
         VmaAllocationInfo inf{};
         vmaGetAllocationInfo(vma_, alloc, &inf);
+        census_add(handle, ci, static_cast<int64_t>(inf.size));
         if (inf.size >= (256ull << 20))
             NXLOG_I(kTag, "large image '%s': %ux%ux%u, %u levels, %u layers, format %d, %llu MB", d.name ? d.name : "?", d.width, d.height, d.depth,
                     d.mip_levels, d.array_layers, static_cast<int>(d.format), static_cast<unsigned long long>(inf.size >> 20));
@@ -1175,6 +1269,7 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
         vi.subresourceRange = {aspect_of(d.format), 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
         r = vkCreateImageView(device_, &vi, nullptr, &img.view);
         if (r != VK_SUCCESS) {
+            census_remove(handle);
             vmaDestroyImage(vma_, handle, alloc);
             vk_gauge_images().sub(1);
             if (why) *why = "vkCreateImageView failed (" + std::to_string(r) + ")";
@@ -1189,7 +1284,7 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
 
 void Device::destroy_image(Image& img) {
     if (img.view) { vkDestroyImageView(device_, img.view, nullptr); vk_gauge_image_views().sub(1); }
-    if (img.image) { vmaDestroyImage(vma_, img.image, img.allocation); vk_gauge_images().sub(1); }
+    if (img.image) { census_remove(img.image); vmaDestroyImage(vma_, img.image, img.allocation); vk_gauge_images().sub(1); }
     img = Image{};
 }
 

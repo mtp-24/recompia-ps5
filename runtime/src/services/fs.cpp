@@ -20,6 +20,7 @@
 #include <mutex>
 #include <sstream>
 
+#include "fs_internal.h"
 #include "fs_romfs.h"
 #include "nxrt/nup.h"
 #include "fs_volume.h"
@@ -67,6 +68,8 @@ FsState& st() {
 
 // ---- save data keys ---------------------------------------------------------------------------------------------------------------
 
+constexpr const char* kAccountFolder = "account";   // the title's account saves (save_key type 1; fs::account_saves_dir)
+
 struct SaveAttr {
     uint64_t application_id = 0;
     uint8_t uid[16] = {};
@@ -109,7 +112,7 @@ std::string save_key(const SaveAttr& a) {
     }
     char b[40];
     switch (a.type) {
-        case 1: k += "account/" + hex_of(a.uid, 16); break;
+        case 1: k += std::string(kAccountFolder) + "/" + hex_of(a.uid, 16); break;
         case 3: k += "device"; break;
         case 5: std::snprintf(b, sizeof b, "cache/%u", a.index); k += b; break;
         case 0:
@@ -171,9 +174,13 @@ bool save_exists(const std::string& key) {
     return stdfs::exists(meta_of(key), ec) && stdfs::is_directory(root_of(key), ec);
 }
 
+// st().mu is held throughout, as by an open and a delete (st().mu, then the save's root lock): the recover here sweeps the folder the
+// saves share, and must not remove a save a delete has just moved out before that delete has flushed the move.
 uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t owner) {
     const std::string key = save_key(a);
+    std::lock_guard<std::mutex> lk(st().mu);
     if (save_exists(key)) return fs::rc::kPathAlreadyExists;
+    if (!fs::Volume::recover(root_of(key).string())) return fs::rc::kGenericFailure;   // before the folder is made: a deleted save's commit goes first
     std::error_code ec;
     stdfs::create_directories(root_of(key), ec);
     if (ec) return fs::rc::kGenericFailure;
@@ -183,9 +190,22 @@ uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t 
     m.owner = owner ? owner : profile().save_data_owner_id;
     m.attr_hex = hex_of(a.raw, 0x40);
     write_meta(key, m);
-    std::lock_guard<std::mutex> lk(st().mu);
     st().ids[save_id_of(key)] = key;
     NXLOG_I("fs", "save data created: %s (%lld bytes, journal %lld)", key.c_str(), static_cast<long long>(size), static_cast<long long>(journal));
+    return 0;
+}
+
+// DeleteSaveData. A save that is mounted (its cached Volume is alive) is locked, as on the console: deleted under it, its next commit
+// would build the save again, and a save made anew would get a second Volume. st().mu is held throughout, so no open starts meanwhile
+// (the same order as an open: st().mu, then the save's root lock). The cached entry goes only with the save.
+uint32_t delete_save(const std::string& key) {
+    std::lock_guard<std::mutex> lk(st().mu);
+    const auto it = st().saves.find(key);
+    if (it != st().saves.end() && it->second.lock()) return fs::rc::kTargetLocked;
+    if (!fs::Volume::remove_save(root_of(key).string())) return fs::rc::kGenericFailure;
+    st().saves.erase(key);
+    std::error_code ec;
+    stdfs::remove(meta_of(key), ec);
     return 0;
 }
 
@@ -586,6 +606,8 @@ void fill_info(uint8_t* e, const std::string& key) {
     e[0x3A] = attr[33];                    // rank
 }
 
+// Every save in save_dir(). On a console with several users that is the started user's own folder, never the base folder the other users'
+// folders and archives are in (services.h save_dir), so only their saves are listed.
 void collect_saves(std::vector<std::string>* keys) {
     std::error_code ec;
     const stdfs::path base = stdfs::u8path(save_dir());
@@ -700,12 +722,8 @@ std::shared_ptr<Service> make_fsp() {
             auto it = st().ids.find(req.arg<uint64_t>(8));
             if (it == st().ids.end()) return fs::rc::kTargetNotFound;
             key = it->second;
-            st().saves.erase(key);
         }
-        std::error_code ec;
-        stdfs::remove_all(root_of(key), ec);
-        stdfs::remove(meta_of(key), ec);
-        return 0;
+        return delete_save(key);
     });
     s->add_cmd(27, "IsExFatSupported", [](Request&, Response& rsp) -> uint32_t {
         rsp.push<uint8_t>(0);
@@ -715,14 +733,7 @@ std::shared_ptr<Service> make_fsp() {
         if (req.in_size < 0x48) return fs::rc::kInvalidArgument;
         const std::string key = save_key(parse_attr(req.in + 8));
         if (!save_exists(key)) return fs::rc::kTargetNotFound;
-        {
-            std::lock_guard<std::mutex> lk(st().mu);
-            st().saves.erase(key);
-        }
-        std::error_code ec;
-        stdfs::remove_all(root_of(key), ec);
-        stdfs::remove(meta_of(key), ec);
-        return 0;
+        return delete_save(key);
     });
     s->add_cmd(32, "ExtendSaveDataFileSystem", [](Request& req, Response&) -> uint32_t {
         std::string key;
@@ -878,7 +889,13 @@ std::shared_ptr<Service> make_fsp() {
 
 }  // namespace
 
+namespace fs {
+std::string account_saves_dir() { return save_dir() + "/" + kAccountFolder; }
+}  // namespace fs
+
 void register_fs() {
+    fs::adopt_shared_saves();           // before anything reads or archives this user's saves
+    fs::apply_save_archive_request();   // before the game can open a save
     add("fsp-srv", [] { return make_fsp(); });
     NXLOG_I("fs", "fsp-srv: RomFS from '%s', save data in '%s'", romfs_dir().c_str(), save_dir().c_str());
 }

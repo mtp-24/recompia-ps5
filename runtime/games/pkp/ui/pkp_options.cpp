@@ -95,7 +95,7 @@ StaticTab g_sound{kSoundRows, &refresh_audio_devices}, g_display{kDisplayRows}, 
     g_inventory{kInventoryRows};
 
 const Tab kTabs[] = {
-    {nullptr, 1, nullptr},   // Game
+    {nullptr, 1, &saves_tab()},   // Game: our save archive rows after the game's own
     {nullptr, 2, nullptr},   // Camera
     {nullptr, 3, &g_sound},
     {"Display", 4, &g_display},
@@ -118,6 +118,26 @@ constexpr int kGameTabs = 3;
 // (tools/settings_tab_icons.py, in this order).
 static_assert(kTabCount <= 16, "the tab bar has 16 cells");
 static_assert(kTabCount - kGameTabs == icons::kTabs, "one icon per tab of ours");
+
+// The tabs the bar shows, in order, as kTabs indexes. A tab of ours that this machine leaves without rows (TabModel::hidden: the PS5's
+// Graphics) has no cell; the game's three tabs always have theirs. The game's tab index (screen + kTabIndex, the bar's + 0xac) and the
+// bar's cells are positions in this list; g.tab is the kTabs index. The bar picks its layout for this count like for any other (its
+// table has one entry per tab count), so a hidden tab needs nothing else.
+struct BarTabs {
+    int tab[kTabCount];
+    int count = 0;
+};
+BarTabs bar_tabs() {
+    BarTabs b;
+    for (int t = 0; t < kTabCount; ++t)
+        if (t < kGameTabs || !kTabs[t].model || !kTabs[t].model->hidden()) b.tab[b.count++] = t;
+    return b;
+}
+int bar_position(const BarTabs& b, int tab) {
+    for (int i = 0; i < b.count; ++i)
+        if (b.tab[i] == tab) return i;
+    return 0;
+}
 
 // ---- state -------------------------------------------------------------------------------------------------------------------------
 
@@ -239,11 +259,12 @@ int hook_open(::Ctx* c, uint64_t, void*) {
     }
     const bool returning = rd<uint8_t>(child + 0x386) != 0;   // back from Button Assignments: the changes so far stay
     g.child = child;
-    g.tab = std::clamp(rd<int>(child + kTabIndex), 0, kTabCount - 1);
-    if (g.tab >= kGameTabs) wr<uint8_t>(child + kGroup, kTabs[g.tab].group);   // the game's table only knows its own three tabs
     if (!returning)
         for (const Tab& t : kTabs)
             if (t.model) t.model->open();
+    const BarTabs bar = bar_tabs();   // after open(): it filters the rows that say whether a tab is shown
+    g.tab = bar.tab[std::clamp(rd<int>(child + kTabIndex), 0, bar.count - 1)];
+    if (g.tab >= kGameTabs) wr<uint8_t>(child + kGroup, kTabs[g.tab].group);   // the game's table only knows its own three tabs
     write_records(g.tab);
     return 0;
 }
@@ -321,8 +342,10 @@ int change_tab(::Ctx* c, int dir) {
         return 1;
     }
     vector_to_store();
-    g.tab = (g.tab + dir + kTabCount) % kTabCount;
-    wr<int>(child + kTabIndex, g.tab);
+    const BarTabs bar = bar_tabs();
+    const int pos = (bar_position(bar, g.tab) + dir + bar.count) % bar.count;
+    g.tab = bar.tab[pos];
+    wr<int>(child + kTabIndex, pos);
     wr<uint8_t>(child + kGroup, kTabs[g.tab].group);
     show_tab(c);
     call(c, g.base + kCursor, child, 1);
@@ -336,11 +359,13 @@ void hook_list_cap(::Ctx* c, uint64_t, void*) { c->x[1] = kTabCount; }
 
 void hook_bar_list(::Ctx* c, uint64_t, void*) {
     g.bar_extended = static_cast<uint32_t>(c->x[24]) != 9;
-    wr<int>(c->x[0] + 0x78, g.bar_extended ? kTabCount : kGameTabs);   // the list's columns: L and R only move within a row of the grid
+    const int shown = bar_tabs().count;
+    wr<int>(c->x[0] + 0x78, g.bar_extended ? shown : kGameTabs);   // the list's columns: L and R only move within a row of the grid
     if (!g.bar_extended) return;
     const uint64_t list = rd<uint64_t>(c->x[0] + 8);
     if (!list) return;
-    for (uint64_t i = kGameTabs; i < kTabCount; ++i) {   // the list's {ptr, size, capacity} of {u64 (index << 32 | 0x2f), u32 0}
+    // the list's {ptr, size, capacity} of {u64 (position << 32 | 0x2f), u32 0}
+    for (uint64_t i = kGameTabs; i < static_cast<uint64_t>(shown); ++i) {
         const uint64_t size = rd<uint64_t>(list + 8);
         if (size == rd<uint64_t>(list + 0x10)) break;
         const uint64_t e = rd<uint64_t>(list) + size * 12;
@@ -352,8 +377,9 @@ void hook_bar_list(::Ctx* c, uint64_t, void*) {
 
 void hook_bar_state(::Ctx* c, uint64_t, void*) {
     if (!g.bar_extended) return;
-    wr<uint8_t>(c->x[21] + 0xa4, kTabCount);
-    c->x[1] = rd<uint32_t>(c->x[9] + (kTabCount - 1) * 4);   // the game masks this index to its three tabs; its 16 entries are 17 - the tab count
+    const int shown = bar_tabs().count;
+    wr<uint8_t>(c->x[21] + 0xa4, static_cast<uint8_t>(shown));
+    c->x[1] = rd<uint32_t>(c->x[9] + (shown - 1) * 4);   // the game masks this index to its three tabs; its 16 entries are 17 - the tab count
 }
 
 // The game sets the icons of its own three cells after this; ours get theirs here (pkp_options_icons.cpp).
@@ -362,11 +388,12 @@ void hook_bar_icons(::Ctx* c, uint64_t, void*) {
     const uint64_t bar = c->x[21];
     const uint64_t cls = (c->x[31] - 0x20) & ~uint64_t{0xf};
     const bool painted = icons::prepare(c, g.base, cls, cls - 0x10);
-    for (uint32_t i = kGameTabs; i < kTabCount; ++i) {
+    const BarTabs tabs = bar_tabs();
+    for (int i = kGameTabs; i < tabs.count; ++i) {   // cell i shows the icon of the tab at that position
         wr<uint16_t>(cls, 0);
-        const uint64_t cell = call(c, g.base + kChildOf, bar + 0x48, kFirstCell + i, cls, 0, 0, cls - 0x10);
+        const uint64_t cell = call(c, g.base + kChildOf, bar + 0x48, kFirstCell + static_cast<uint32_t>(i), cls, 0, 0, cls - 0x10);
         if (!cell || rd<uint16_t>(cls) != kCellClass) continue;
-        icons::set_cell(c, g.base, cell + 0x30, static_cast<int>(i) - kGameTabs, painted, cls - 0x10);
+        icons::set_cell(c, g.base, cell + 0x30, tabs.tab[i] - kGameTabs, painted, cls - 0x10);
     }
 }
 
@@ -375,9 +402,10 @@ void hook_bar_icons(::Ctx* c, uint64_t, void*) {
 int hook_bar_title(::Ctx* c, uint64_t, void*) {
     const uint64_t ret = c->x[30] - g.base;
     if (!g.bar_extended || (ret != kBarTitleBuild && ret != kBarTitleChange && ret != kBarTitleChangeAlt)) return 0;
-    const int tab = rd<int>(c->x[19] + 0xac);
-    if (tab < kGameTabs || tab >= kTabCount) return 0;
-    set_text(c, c->x[0], kTitleSlot, kTabs[tab].title);
+    const int pos = rd<int>(c->x[19] + 0xac);   // a position in the bar
+    const BarTabs tabs = bar_tabs();
+    if (pos < kGameTabs || pos >= tabs.count) return 0;
+    set_text(c, c->x[0], kTitleSlot, kTabs[tabs.tab[pos]].title);
     return 1;
 }
 

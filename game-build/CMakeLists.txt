@@ -229,6 +229,10 @@ elseif(APPLE)
     # The main thread's stack: lifted code nests deeply. /STACK has no direct equivalent; -stack_size writes the size into the
     # Mach-O LC_MAIN header, which is what the kernel gives the main thread (128 MiB, the same number as the Windows flag).
     target_link_options(pkp PRIVATE "-Wl,-stack_size,0x8000000")
+elseif(PS5)
+    # PS5 (runtime/cmake/ps5_toolchain.cmake): CMake writes a link manifest and tools/ps5/build_game.py links the title from it. The
+    # console's main thread has 2 MiB and cannot grow, so main() runs on a thread with a large stack (runtime/src/os/os_ps5_title.cpp,
+    # linked with --wrap=main): nothing to set here.
 else()
     # Linux: glibc ignores the PT_GNU_STACK size for the main thread; the runtime raises RLIMIT_STACK to 128 MiB before main
     # (os_posix_thread.cpp raise_main_stack). The size is still written for a loader that reads it.

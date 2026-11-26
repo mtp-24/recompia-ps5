@@ -91,6 +91,9 @@ private:
     const RegionTable* regions_ = nullptr;
     size_t live_off_ = 0;
     int live_lines_ = 0;
+    bool live_note_kept_ = false;   // run mode: a parse-error status stays until new lines arrive
+    bool live_idle_written_ = false;
+    bool live_run_ = false;        // [test] live_wait = run: with no new line the game keeps running (default block: it waits)
     bool poll_live(uint64_t k, const GameState& s, bool valid);       // true when new steps were appended
     bool write_live_status(uint64_t k, const GameState& s, bool valid, const char* note);
     void advance() { idx_++; started_ = false; remaining_ = 0; }

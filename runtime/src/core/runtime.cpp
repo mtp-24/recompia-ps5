@@ -124,6 +124,7 @@ void shutdown() {
     prof_sampler_stop();
     soak_stop();
     hitch_stop();
+    ft::stop();   // the frame trace: what was recorded since its last flush (a no-op when no trace runs)
     watchdog_stop();
     kernel::starvation_guard_stop();
     memguard_stop();

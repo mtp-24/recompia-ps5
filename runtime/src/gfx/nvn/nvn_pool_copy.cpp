@@ -40,6 +40,7 @@
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
 #include "nxrt/host_device.h"
+#include "nxrt/platform_facts.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/write_watch.h"
@@ -78,6 +79,8 @@ bool auto_copy() {
     if (!d.features().external_memory_host) {
         on = true;
         why = ", the GPU cannot import host memory (no VK_EXT_external_memory_host)";
+    } else if (facts::kImportedMemoryIsFree) {
+        why = ", an import costs this host no memory (nxrt/platform_facts.h): pools are imported";
     } else if (d.properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
         VkPhysicalDeviceMemoryProperties mp = {};
         vkGetPhysicalDeviceMemoryProperties(d.physical(), &mp);

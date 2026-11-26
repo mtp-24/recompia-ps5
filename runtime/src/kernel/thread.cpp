@@ -41,6 +41,9 @@ GaugeHook gauge_threads("kernel.threads", [] {
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
 void finish_current(KThread& t) {
+    // no guest code runs on t.ctx again: its per-context cache slots serve other contexts (the import cache has 256)
+    dispatch_ctx_release(&t.ctx);
+    import_ctx_release(&t.ctx);
     diag_unregister_thread();
     detail::thread_mark_exited(t);
     t_self = nullptr;

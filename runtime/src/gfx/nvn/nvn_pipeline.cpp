@@ -46,6 +46,7 @@
 #include "nxrt/gauge.h"
 #include "nxrt/host_device.h"
 #include "nxrt/log.h"
+#include "nxrt/qpc.h"
 #include "nvn_format_guard.h"
 #include "nvn_fnv.h"
 #include "nvn_gpu_internal.h"
@@ -115,6 +116,9 @@ bool g_driver_const_made = false;
 // Counters mirrored at the sites that change the maps above (they are render thread only, so the gauge reads these instead).
 nxrt::GaugeCounter g_pipes_created{"nvn.pipelines_created"};     // ever; same events as counters().pipelines_created (shader parts included)
 nxrt::GaugeCounter g_gfx_keys{"nvn.pipeline_keys"};              // entries in g_gfx: one per graphics key tried (a failed build keeps its entry)
+nxrt::GaugeCounter g_fb_hits{"nvn.pipe.cache_hits"};             // pipelines the driver found in the pipeline cache (creation feedback)
+nxrt::GaugeCounter g_fb_misses{"nvn.pipe.cache_misses"};         // ... it had to compile
+nxrt::GaugeCounter g_fb_create_us{"nvn.pipe.create_us"};         // time spent creating pipelines, any thread
 nxrt::GaugeCounter g_compute_keys{"nvn.compute_pipeline_keys"};  // entries in g_compute
 nxrt::GaugeCounter g_const_n{"nvn.const_buffers"};               // entries in g_const_bufs
 nxrt::GaugeCounter g_const_bytes{"nvn.const_buffers.bytes"};     // bytes of the constant buffers in g_const_bufs
@@ -1140,9 +1144,15 @@ VkPipeline create_compute(const ShaderInfo* cs, const ProgLayout& layout) {
     ci.stage.module = m;
     ci.stage.pName = "main";
     ci.layout = layout.layout;
+    VkPipelineCreationFeedback fb{};
+    VkPipelineCreationFeedbackCreateInfo fi{VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO};
+    fi.pPipelineCreationFeedback = &fb;
+    ci.pNext = &fi;
     const uint64_t tp0 = nxrt::hitch_ticks();
     const VkResult cr = vkCreateComputePipelines(vkdev(), g_cache, 1, &ci, nullptr, &pipe);
-    if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - tp0);
+    const uint64_t ticks = nxrt::hitch_ticks() - tp0;
+    if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, ticks);
+    if (cr == VK_SUCCESS) note_pipeline_feedback(fb, ticks);
     if (cr != VK_SUCCESS) {
         NXLOG_E(kTag, "compute pipeline failed for %s", cs->hash.c_str());
         return VK_NULL_HANDLE;
@@ -1330,6 +1340,13 @@ VkBuffer driver_constants_buffer(VkDeviceSize* range) {
 }
 
 size_t pipeline_count() { return static_cast<size_t>(g_pipeline_count.get()); }
+
+void note_pipeline_feedback(const VkPipelineCreationFeedback& fb, uint64_t ticks) {
+    g_fb_create_us.add(static_cast<int64_t>(ticks * 1000000ull / nxrt::qpc::freq()));
+    if (!(fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT)) return;   // the driver did not say
+    if (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) g_fb_hits.add(1);
+    else g_fb_misses.add(1);
+}
 
 void module_cache_clear() {
     VkDevice d = vkdev();

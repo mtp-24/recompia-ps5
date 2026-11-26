@@ -53,6 +53,11 @@ struct State {
     uint64_t proc_cpu = 0;
 };
 
+ThreadCpuSample& last_sample() {
+    static ThreadCpuSample s;
+    return s;
+}
+
 struct Name {
     uint64_t created = 0;
     std::string name;
@@ -91,6 +96,8 @@ bool list_threads(State& s) {
 
 void thread_cpu_tick() {
     static State s;                  // the hitch monitor thread is the only caller
+    thread_cpu_publish();
+    last_sample().seconds = 0;       // until this tick has figures of its own
     if (!s.read) {
         s.read = true;
         s.on = config_get_bool("diag", "thread_cpu", true);
@@ -156,6 +163,12 @@ void thread_cpu_tick() {
 
     auto ms_s = [secs](uint64_t cpu) { return static_cast<double>(cpu) / 10000.0 / secs; };
     std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.cpu != b.cpu ? a.cpu > b.cpu : a.label < b.label; });
+    ThreadCpuSample& last = last_sample();
+    last.seconds = secs;
+    last.process_ms_per_s = ms_s(proc_used);
+    last.threads_ms_per_s = ms_s(threads_cpu);
+    last.rows.clear();
+    for (const Row& r : rows) last.rows.push_back(ThreadCpuRow{r.label, r.count, ms_s(r.cpu)});
     char b[160];
     std::snprintf(b, sizeof b, "thread cpu over %.1f s on %u cpus, ms/s (%% of one): process %.0f (%.1f%%), threads %.0f (%.1f%%)", secs,
                   std::max(1u, std::thread::hardware_concurrency()), ms_s(proc_used), ms_s(proc_used) / 10.0, ms_s(threads_cpu), ms_s(threads_cpu) / 10.0);
@@ -182,7 +195,19 @@ void thread_cpu_tick() {
     const uint64_t ended = proc_used > threads_cpu ? proc_used - threads_cpu : 0;
     std::snprintf(b, sizeof b, "; ended %.0f (%.1f%%)", ms_s(ended), ms_s(ended) / 10.0);
     line += b;
+#if !defined(_WIN32)
+    // The host reads no other thread's clock (the PS5): the threads that record their own time are counted, the rest goes into "ended".
+    if (nxos_thread_cpu_recorded()) line += " (threads as recorded: guest threads, the presenting thread and this one; others show as ended)";
+#endif
     NXLOG_I(kTag, "%s", line.c_str());
+}
+
+const ThreadCpuSample& thread_cpu_last() { return last_sample(); }
+
+void thread_cpu_publish() {
+#if !defined(_WIN32)
+    nxos_publish_thread_cpu();
+#endif
 }
 
 }  // namespace nxrt::diag

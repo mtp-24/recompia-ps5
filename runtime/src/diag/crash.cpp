@@ -168,11 +168,13 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
     std::string tname = "unregistered";
     bool named = false;
     ::Ctx* gctx = nullptr;
+    detail::StackRange stack;   // bounds the host stack walk below: the faulting thread's rbp may be scratch, not a frame
     for (const auto& t : threads) {
         if (t.host_tid != tid) continue;
         if (!named) {
             tname = t.name.empty() ? std::string("(unnamed)") : t.name;
             named = true;
+            stack = {t.stack_lo, t.stack_hi};
         }
         if (!gctx && t.ctx) gctx = t.ctx;
     }
@@ -207,6 +209,14 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
                     static_cast<unsigned long>(mbi.Protect), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(mbi.BaseAddress)),
                     static_cast<unsigned long long>(mbi.RegionSize));
     }
+#if !defined(_WIN32)
+    // What the memory backend itself knows of that page (os/nx_os.h): on the PS5 with lazy backing, the unit, the protection it wants
+    // and the kernel's, and its fault decisions, since a fault it passed on ends here.
+    {
+        static char backend[12288];   // the reporter runs once, on its own thread; 24 decision lines fit
+        if (nxos_vm_describe(static_cast<uintptr_t>(rip), backend, sizeof backend)) out += backend;
+    }
+#endif
     // The stack pointer's own region: on a stack overflow the fault address is the guard page and sp has already left the stack,
     // so this shows which region sp is really in (a stack, the guard, or nothing mapped).
     {
@@ -246,9 +256,12 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
         appendf(out, "  %s address 0x%llx\n", what, static_cast<unsigned long long>(rec->ExceptionInformation[1]));
     }
 
-    // Last guest function: the lifted function whose host code contains the faulting instruction.
-    if (const uint64_t g = guest_function_of(rip))
-        appendf(out, "last guest function entered: f_%llx\n", static_cast<unsigned long long>(g));
+    // Last guest function: the lifted function whose host code contains the faulting instruction. The POSIX shim's exception address is
+    // the data address of a memory fault (si_addr), so the context's pc is asked too.
+    uint64_t entered = guest_function_of(rip);
+    if (!entered) entered = guest_function_of(ctx_pc(cx));
+    if (entered)
+        appendf(out, "last guest function entered: f_%llx\n", static_cast<unsigned long long>(entered));
     else
         out += "last guest function entered: (unknown: fault address is not inside lifted code)\n";
 
@@ -306,7 +319,7 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
     // Host call stack, symbolised.
     uint64_t frames[kMaxHostFrames] = {};
     rep_mark("crash: rep: stack\n");
-    const size_t nframes = detail::capture_stack(cx, frames, kMaxHostFrames);
+    const size_t nframes = detail::capture_stack(cx, frames, kMaxHostFrames, detail::StackOf::Faulted, stack);
     out += "host call stack (innermost first):\n";
     if (!nframes) out += "  (none)\n";
     for (size_t i = 0; i < nframes; ++i) appendf(out, "  %s\n", symbols_describe(frames[i]).c_str());

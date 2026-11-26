@@ -2,6 +2,10 @@
 // os_posix_seh.cpp: structured exceptions for src/os/nx_os.h -- the vectored handlers, the top-level filter, RaiseException,
 // the guarded call (the __try/__except stand-in) and the signal handler they all run from, with its altstack and fault ring.
 #include "nx_os_internal.h"
+#include "os_vm.h"
+#if defined(NXRT_PS5)
+#include "os_ps5_signals.h"
+#endif
 
 #if !defined(_WIN32)
 
@@ -11,13 +15,15 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #else
 #include <ucontext.h>
+#endif
+#if defined(NXRT_PS5)
+#include "ps5platform/context.h"   // the console's ucontext_t layout (uc_mcontext six words later than FreeBSD's)
 #endif
 
 #include <algorithm>
@@ -118,6 +124,11 @@ void fill_context(CONTEXT* cx, void* uctx) {
     cx->sp = ss.__sp;
     cx->pc = ss.__pc;
     cx->Cpsr = ss.__cpsr;
+#elif defined(NXRT_PS5)
+    // FreeBSD's mcontext, at the console's offset (ps5platform/context.h checks it at compile time).
+    cx->pc = static_cast<ULONGLONG>(uc->uc_mcontext.mc_rip);
+    cx->sp = static_cast<ULONGLONG>(uc->uc_mcontext.mc_rsp);
+    cx->fp = static_cast<ULONGLONG>(uc->uc_mcontext.mc_rbp);
 #elif defined(__x86_64__)
     const auto& g = uc->uc_mcontext.gregs;
     cx->pc = static_cast<ULONGLONG>(g[REG_RIP]);
@@ -191,6 +202,22 @@ void note_fault(int sig, void* addr, uint64_t pc, uint64_t sp) {
 }
 
 void handler(int sig, siginfo_t* info, void* uctx) {
+    // A backend that backs memory as it is touched (os_vm.h vm::fault) answers first, before anything else here reads thread-local
+    // storage (the PS5's is emulated and allocates on a thread's first use): the vectored handlers (the write tracker reads every fault as
+    // a write to a page of its own) never see a page that only had no backing yet.
+    if ((sig == SIGSEGV || sig == SIGBUS) && info) {
+#if defined(NXRT_PS5)
+        const nxos::vm::FaultInfo fi = nxos_ps5_fault_info(uctx, reinterpret_cast<uintptr_t>(info->si_addr));
+#else
+        const nxos::vm::FaultInfo fi{};
+#endif
+        const int saved_errno = errno;   // backing a unit makes system calls; the interrupted code may be between a call and its errno
+        if (nxos::vm::fault(reinterpret_cast<uintptr_t>(info->si_addr), fi)) {
+            errno = saved_errno;
+            return;
+        }
+        errno = saved_errno;
+    }
     EXCEPTION_RECORD rec{};
     rec.ExceptionCode = code_of_signal(sig);
     rec.ExceptionAddress = info ? info->si_addr : nullptr;
@@ -354,6 +381,22 @@ void RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR* args)
 }
 
 void nxos_install_altstack(void) {
+#if defined(NXRT_PS5)
+    // Emulated TLS (cmake/ps5_toolchain.cmake): a thread's first access to a thread_local allocates its storage, which the signal
+    // handler must never be the one to do (malloc is not async-signal-safe). Every thread installs its altstack before it can fault, so
+    // the shim's thread-locals a handler can reach (this file's, os_posix_thread.cpp's, and SetLastError's from a VEH handler's
+    // VirtualProtect) are touched here first. A thread the runtime did not start (a driver's) never installs one: a fault there is not
+    // the runtime's to handle.
+    {
+        GuardFrame* volatile guard = t_guard;
+        const char* volatile name = t_thread_name;
+        volatile DWORD err = GetLastError();
+        (void)guard;
+        (void)name;
+        (void)err;
+        touch_thread_locals();
+    }
+#endif
     stack_t cur{};
 #if defined(__ANDROID__)
     // bionic gives every thread a 16 KiB one of its own, too small for the handler (VEH chain, crash report): replaced below.
@@ -365,12 +408,18 @@ void nxos_install_altstack(void) {
     // altstack sat exactly where a stack overflow lands and the handler then overwrote the thread's deepest live frames (the
     // land thread's overflow turned into handler->note_fault recursion on 2026-11-10). 64 KiB of stack over a 64 KiB guard.
     // Linux has the same requirement for the same reason: a guest thread that overflows must be reported, not lost.
+    // VirtualAlloc, not mmap: the mapping comes from where the host's large allocations come from (direct memory on the PS5, whose
+    // anonymous mappings draw on the title's small flexible budget, os_vm.h), one per thread. The guard below it is reserved and never
+    // committed: it costs no memory and faults like a no-access page.
     static thread_local char* alt = nullptr;
     if (!alt) {
-        void* p = ::mmap(nullptr, 2 * 64 * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p == MAP_FAILED) return;
-        ::mprotect(p, 64 * 1024, PROT_NONE);
-        alt = static_cast<char*>(p);
+        char* p = static_cast<char*>(VirtualAlloc(nullptr, 2 * 64 * 1024, MEM_RESERVE, PAGE_NOACCESS));
+        if (!p) return;
+        if (!VirtualAlloc(p + 64 * 1024, 64 * 1024, MEM_COMMIT, PAGE_READWRITE)) {
+            VirtualFree(p, 0, MEM_RELEASE);
+            return;
+        }
+        alt = p;
     }
     stack_t ss{};
     ss.ss_sp = alt + 64 * 1024;

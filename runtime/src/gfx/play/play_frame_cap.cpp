@@ -14,8 +14,8 @@ gfx::PresentMode present_mode_for(const DisplaySettings& d) {
 }
 
 // [display] fps_snap = auto|true|false (controls.ini / F1 "Cap FPS to 30 for Steam Deck"; NXRT_DISPLAY_FPS_SNAP overrides it), read on every apply_frame_cap. auto (default) = on for a detected Steam Deck
-// (host_is_steam_deck: its 90 / 60 Hz panel has no VRR) and a phone (host_is_phone), off on every other machine (a desktop screen may be VRR, and a
-// player's chosen 40 must stay 40). Returns the divisor k (>= 2) the cap snaps to, or 0 with *reason set to why it does not.
+// (host_is_steam_deck: its 90 / 60 Hz panel has no VRR), a phone (host_is_phone) and a console (HostKind::Console: its title drives the TV at a fixed
+// 59.94 or 119.88 Hz without VRR), off on every other machine (a desktop screen may be VRR, and a player's chosen 40 must stay 40). Returns the divisor k (>= 2) the cap snaps to, or 0 with *reason set to why it does not.
 // The first half of that decision, without the cap: the player has vsync on and fps_snap says the screen is a fixed-refresh panel.
 static bool snap_wanted(const DisplaySettings& d, const char** reason) {
     std::string mode = config_get_str("display", "fps_snap", "");    // the env override, else the player's setting
@@ -24,8 +24,12 @@ static bool snap_wanted(const DisplaySettings& d, const char** reason) {
     const bool forced_off = mode == "false" || mode == "off" || mode == "0";
     if (!d.vsync) { *reason = "vsync off"; return false; }
     if (forced_off) { *reason = "fps_snap off"; return false; }
-    // a phone's panel has no VRR either: auto snaps there too, so a cap is a whole number of refreshes (120 Hz: 30, 24, 20)
-    if (!forced_on && !host_is_steam_deck() && !host_is_phone()) { *reason = "fps_snap auto, not a Steam Deck or a phone"; return false; }
+    // a phone's panel has no VRR either, nor a console's TV (#817: a limiter just under the refresh rate repeats a frame every ~2000 refreshes
+    // there): auto snaps there too, so a cap is a whole number of refreshes (120 Hz: 30, 24, 20) or the display alone paces it
+    if (!forced_on && !host_is_steam_deck() && !host_is_phone() && host_profile().kind != HostKind::Console) {
+        *reason = "fps_snap auto, not a Steam Deck, a phone or a console";
+        return false;
+    }
     return true;
 }
 
@@ -110,6 +114,7 @@ void apply_frame_cap(const Settings& s) {
     st.limiter.set_target_fps(cap);
     // Reflex / Anti-Lag pace to the same cap (remembered for a renderer that is created later), the game's ceiling included (set_max_fps)
     extras::lowlat_note_cap(st.limiter.effective_fps());
+    extras::scene_auto_note_cap(st.limiter.effective_fps());   // the automatic scene resolution holds the cap's frame, not a faster refresh
 }
 
 }  // namespace detail

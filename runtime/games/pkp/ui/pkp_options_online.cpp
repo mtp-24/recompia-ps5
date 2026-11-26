@@ -5,12 +5,16 @@
 // the game runs. The online name and the reset of the online ID stay in the launcher. A plain table of rows, like the other PC tabs.
 #include "ui/pkp_options_model.h"
 
+#include "nxrt/host_device.h"
+
 namespace nxrt::games::pkp::options_detail {
 namespace {
 
+bool launcher() { return nxrt::host_profile().launcher; }
+
 // clang-format off
 constexpr Row kOnline[] = {
-    key_row("Share that I am online", "While the game runs, the launcher tells the Recompia online server that you are playing: your online name from the launcher (empty: anonymous), the version, Windows or Linux, and how many creatures have a home in your save. Never your save or your user ID. Off unless you switch it on.", settings::Key::OnlinePresence),
+    when(key_row("Share that I am online", "While the game runs, the launcher tells the Recompia online server that you are playing: your online name from the launcher (empty: anonymous), the version, Windows or Linux, and how many creatures have a home in your save. Never your save or your user ID. Off unless you switch it on.", settings::Key::OnlinePresence), launcher),   // the launcher reads it: none beside a PS5 title
     key_row("Online events", "Tells the game it has an internet connection, so events that need one the first time, such as Apples to Applin, can start. Nothing is sent, and the game's other online services still do not work.", settings::Key::OnlineEvents),
 };
 // clang-format on

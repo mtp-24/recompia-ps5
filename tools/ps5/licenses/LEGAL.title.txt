@@ -1,0 +1,23 @@
+Recompia PS5 test titles - licences
+===================================
+
+These are test titles of the Recompia PS5 port (M0: a Vulkan smoke test; M1.5: a memory probe). They contain no game
+code and no game files.
+
+The titles link the PS5 payload SDK fork's platform layer (GPL-3.0-or-later; with musl's regex, MIT, and dlmalloc,
+public domain), PS5_Vulkan's start-up code (GPL-3.0-or-later), RADV from PS5_Mesa (MIT and the licences in
+licenses/radv/) and LLVM's libc++, libc++abi, libunwind and compiler-rt builtins (Apache-2.0 WITH LLVM-exception), so
+each title is under GPL-3.0-or-later as a whole (licenses/platform/GPL-3.0.txt). Their own code is in the Recompia PS5
+repository under tools/ps5/; parts of it are adapted from Mario Kart World: Pit Stop and the PS5 Vulkan Template, both
+MIT (licenses/tools-ps5/). sce_module/libc.prx is generated from PS5_Vulkan's tooling/native/libc_builder.cpp
+(GPL-3.0-or-later, Copyright (C) 2026 BlackBearReloaded).
+
+The source of every part: PS5_PayloadSDK 611893fc25ef, PS5_Vulkan 7f492b4c6f67 and PS5_Mesa 0f86253f674c, as published in the
+source/ assets of Mario Kart World: Pit Stop's ps5-0.2.1 release, with the RADV patches in tools/ps5/radv/ of the Recompia
+PS5 repository applied (tools/ps5/build_radv.py); LLVM 18.1.8 (llvm-project) for libc++, libc++abi and libunwind, as shipped
+prebuilt in ps5-payload-sdk v0.42, and the compiler-rt builtins of Pit Stop's ps5-0.2.1 builder. A Recompia PS5 release
+lists them all in its SOURCES.txt and carries the source archive of each but LLVM (its link is given there;
+tools/ps5/release_ps5.py).
+
+"PlayStation" and "PS5" are trademarks of Sony Interactive Entertainment Inc. Vulkan is a registered trademark of the
+Khronos Group Inc.; the RADV port is not a conformant product. Not affiliated with or endorsed by Sony or Nintendo.

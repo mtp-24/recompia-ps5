@@ -16,7 +16,7 @@ namespace fsapi {
 uint32_t ensure_account_save(uint64_t uid_hi, uint64_t uid_lo, bool* created);
 // Size and journal size of the account save data (the values nn::fs::GetSaveDataSize reports); the fs "path not found" result when absent.
 uint32_t account_save_size(uint64_t uid_hi, uint64_t uid_lo, int64_t* size, int64_t* journal);
-// Save commits that failed (fs_volume.cpp: a write failed, or the commit itself could not be written) since the start, and the Win32 error
+// Save commits that failed (fs_commit.cpp: a write failed, or the commit itself could not be written) since the start, and the Win32 error
 // of the last one. The last good save is kept. The overlay shows a notice when the count grows. Any thread.
 struct SaveFailures {
     uint32_t count = 0;
@@ -44,6 +44,28 @@ void set_save_commit_listener(void (*fn)());
 // commit itself succeeds, so the game sees its save done. For a game module that owns some files of its save and writes them itself.
 // One filter; null: none. Any thread; fn runs on the committing thread and must not block.
 void set_save_commit_hold(bool (*fn)(const std::string& root, const std::string& rel));
+
+// The save archive (fs_archive.cpp): the title's account saves moved aside, never deleted, into folders named by the time they were
+// archived (YYYYMMDD-HHMMSS) in the folder beside [fs] save_dir that has its name and "-archive" ("save" -> "save-archive"). A request is
+// carried out at the next start, before the game can open a save: the game keeps its save open while it runs, so the caller closes the
+// game after asking (play::request_quit). Every request is tried once: one that cannot be carried out is dropped with a notice, and the
+// saves stay where they are (an archived save can be asked for again). Any thread.
+constexpr int kMaxSaveArchives = 20;
+std::vector<std::string> save_archives();   // the archived saves' folder names, newest first (only folders that hold a save)
+// A save is being written now (uncommitted changes in its work folder, or a commit under way). Best effort: a save that starts after the
+// check and is cut by the process's end is finished at the next start (fs_volume.h recovery) before anything moves.
+bool save_busy();
+enum class SaveArchiveRefusal : uint8_t {
+    None,
+    Busy,   // a save is being written
+    Full,   // a new game: the archive holds kMaxSaveArchives saves already
+    Gone,   // no such archived save
+    Io,     // the request could not be written
+    Shared, // the save folder holds the saves of more than one user (a desktop launcher's profiles share it): the set moves whole
+};
+// Asks for the swap at the next start: restore empty starts a new game (the current saves are archived); else that archive's saves come
+// back and the current ones are archived first.
+SaveArchiveRefusal request_save_archive(const std::string& restore);
 }  // namespace fsapi
 
 // ---- am (am.cpp): console state changes from the host --------------------------------------------------------------------------------

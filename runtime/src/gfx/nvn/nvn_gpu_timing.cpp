@@ -21,6 +21,7 @@
 #include "nxrt/ftrace.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
+#include "nxrt/extras.h"
 #include "nxrt/perf_report.h"
 #include "nxrt/platform_facts.h"
 #include "vk_gauges.h"
@@ -133,7 +134,11 @@ void init(gfx::Device& dev, uint32_t slots) {
     t->period = dev.properties().limits.timestampPeriod;
     t->slot.resize(slots);
     t->trace_exec = ft::on();
-    t->report_exec = perf::enabled() && dev.properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && dev.timestamps_supported();
+    // A discrete GPU, or any GPU while a benchmark measures or the automatic scene resolution needs GPU load the kernel does not give (an
+    // integrated one's GPU work otherwise stays as it is).
+    t->report_exec = perf::enabled() &&
+                     (dev.properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU || perf::bench_on() || extras::scene_auto_wants_gpu_timing()) &&
+                     dev.timestamps_supported();
     t->trace_passes = ft::on() && config_get_bool("prof", "gpu_passes", false);
     if constexpr (facts::kPhone) g_pb.on = dev.timestamps_supported();
     if ((t->trace_exec || t->report_exec || (facts::kPhone && g_pb.on)) && !make_pool(*t, slots * 2, &t->qpool)) {
@@ -144,8 +149,8 @@ void init(gfx::Device& dev, uint32_t slots) {
     t->sampling = t->report_exec && !t->trace_passes;
     perf::set_gpu_timing(t->report_exec);
     if (perf::enabled())
-        NXLOG_I(kTag, "performance report: %s", t->report_exec ? "GPU busy time from two timestamps per submission; a one-frame pass sample when the frame rate is GPU-bound (discrete GPU)"
-                                                                : "no GPU timestamps (not a discrete GPU): the verdict comes from the CPU side");
+        NXLOG_I(kTag, "performance report: %s", t->report_exec ? "GPU busy time from two timestamps per submission; a one-frame pass sample when the frame rate is GPU-bound"
+                                                                : "no GPU timestamps (not a discrete GPU, no benchmark): the verdict comes from the CPU side");
     g_t = t;
 }
 

@@ -21,6 +21,7 @@
 #include "nxrt/host_device.h"
 #include "nxrt/input.h"
 #include "nxrt/platform.h"
+#include "nxrt/platform_facts.h"
 #include "play_game.h"
 
 namespace nxrt::games::pkp::options_detail {
@@ -72,7 +73,26 @@ int fps_get(const S& s) {
     return std::clamp(k, 1, n);
 }
 void fps_set(S& s, int v) { s.display.fps_cap = fps_value(v); play::quality_preset_edited(s.display, play::QualityField::FrameLimit); }
-bool not_phone() { return !nxrt::host_is_phone(); }
+// What the machine has (nxrt/host_device.h host_profile): a phone gets its own variants of some rows; a machine without a keyboard and mouse
+// or HDR output does not show their rows.
+bool phone() { return nxrt::host_profile().kind == nxrt::HostKind::Phone; }
+bool not_phone() { return !phone(); }
+bool keyboard_mouse() { return nxrt::host_profile().keyboard_mouse; }
+bool hdr_output() { return nxrt::host_hdr_output(); }
+// The HDR signal is a choice where the display may offer HDR10 and scRGB (a desktop); a console's offers HDR10 alone.
+bool hdr_format() { return hdr_output() && nxrt::host_profile().hdr_output == nxrt::HdrOutput::Always; }
+// The output's refresh rate is the title's to pick at start (a console); a desktop's or a phone's window system decides it.
+bool refresh_choice() { return nxrt::host_profile().refresh_choice; }
+// The rows that tune frame pacing, resolution, upscaling and the renderer: not where the machine's own tuning is fixed (a console:
+// HostProfile::fixed_tuning); desktop_tunable() for the rows a phone has its own variant of. The keys of the rows these hide are
+// the ones play_config_table.cpp flags machine_tuned, which a fixed-tuning machine resets once; hiding a row later means flagging
+// its key and a new [meta] tuning_rev (play_config_migrate.cpp), or a value set before stays out of reach.
+bool tunable() { return !nxrt::host_profile().fixed_tuning; }
+bool desktop_tunable() { return not_phone() && tunable(); }
+// A window the player arranges (its focus mutes the sound, its shape sets the picture's); a console's TV picture is the title's own 16:9.
+bool window_system() { return nxrt::host_profile().window_system; }
+bool audio_devices() { return nxrt::host_profile().audio_devices; }
+bool keyboard_mouse_free() { return !nxrt::host_profile().keyboard_mouse; }
 
 // A phone's Resolution row: [pkp] resolution (render/pkp_phone_res.h), percent of the screen per side in 5 % steps from kPhoneResMin up to
 // the screen (or its presented share); a value between the steps (worked out from the keys before it) is an entry of its own. Each entry
@@ -216,10 +236,10 @@ void upscaler_set(S& s, int v) { s.extras.upscale.mode = upscalers()[static_cast
 
 const Row kSound[] = {
     number("Master Volume", "The volume of everything in the game, on top of the sliders above.", 0, 100, "%.0f%%", 0, 1, ROW_PCT(audio.volume)),
-    choice("Mute in Background", "Silence the game while its window is not in focus.", kOffOn, 2, ROW_BOOL(audio.mute_unfocused)),
-    dynamic("Output Device", "The sound device the game plays through.", device_text, device_max,
+    when(choice("Mute in Background", "Silence the game while its window is not in focus.", kOffOn, 2, ROW_BOOL(audio.mute_unfocused)), window_system),
+    when(dynamic("Output Device", "The sound device the game plays through.", device_text, device_max,
             [](const S& s) { for (size_t i = 0; i < g_devices.size() && i < 250; ++i) if (g_devices[i] == s.audio.device) return static_cast<int>(i) + 1; return 0; },
-            [](S& s, int v) { s.audio.device = v <= 0 || v > static_cast<int>(g_devices.size()) ? "default" : g_devices[static_cast<size_t>(v - 1)]; }, true),
+            [](S& s, int v) { s.audio.device = v <= 0 || v > static_cast<int>(g_devices.size()) ? "default" : g_devices[static_cast<size_t>(v - 1)]; }, true), audio_devices),
 };
 
 // Window rows only where the window system has a choice of modes (a phone has one: nxrt/platform.h window_modes).
@@ -232,22 +252,26 @@ constexpr Row kDisplay[] = {
     when(names("Window Size", "The size of the window in windowed mode.", kSizeNames, kSizeCount + 1,
           [](const S& s) { for (int i = 0; i < kSizeCount; ++i) if (s.display.width == kWidths[i] && s.display.height == kHeights[i]) return i; return kSizeCount; },
           [](S& s, int v) { if (v < kSizeCount) { s.display.width = kWidths[v]; s.display.height = kHeights[v]; } }), several_window_modes),
-    names("Aspect Ratio", "The shape of the picture. Auto follows the window; 16:9 is the game's own.", kAspectNames, kAspectCount + 1,
+    when(names("Aspect Ratio", "The shape of the picture. Auto follows the window; 16:9 is the game's own.", kAspectNames, kAspectCount + 1,
           [](const S& s) { return index_of(kAspectValues, kAspectCount, s.display.aspect, kAspectCount); },
-          [](S& s, int v) { if (v < kAspectCount) s.display.aspect = kAspectValues[v]; }, true),
-    choice("Letterbox", "Black bars keep the picture's shape when it does not fit the window, instead of stretching it.", kOffOn, 2, ROW_BOOL(display.keep_aspect)),
-    when(choice("VSync", "Wait for the display between frames: no tearing, a little more delay.", kOffOn, 2, ROW_BOOL(display.vsync)), not_phone),
+          [](S& s, int v) { if (v < kAspectCount) s.display.aspect = kAspectValues[v]; }, true), window_system),
+    when(choice("Letterbox", "Black bars keep the picture's shape when it does not fit the window, instead of stretching it.", kOffOn, 2, ROW_BOOL(display.keep_aspect)), window_system),
+    // [display] refresh_rate: the output opens once, at start (platform::InitOptions::refresh_hz)
+    when(choice("Refresh Rate", "120 Hz runs the game at up to 120 fps on a TV that takes it; other TVs stay at 60 Hz.", {"60 Hz", "120 Hz"}, 2,
+                [](const S& s) { return s.display.refresh_rate == 120 ? 1 : 0; }, [](S& s, int v) { s.display.refresh_rate = v ? 120 : 60; }, true),
+         refresh_choice),
+    when(choice("VSync", "Wait for the display between frames: no tearing, a little more delay.", kOffOn, 2, ROW_BOOL(display.vsync)), desktop_tunable),
     when(names("Frame Rate Limit", "The highest frame rate. Match Display follows the refresh rate.", kFpsNames, kFpsCount + 1,
           [](const S& s) { return index_of(kFpsValues, kFpsCount, s.display.fps_cap, kFpsCount); },
-          [](S& s, int v) { if (v < kFpsCount) { s.display.fps_cap = kFpsValues[v]; play::quality_preset_edited(s.display, play::QualityField::FrameLimit); } }), not_phone),
+          [](S& s, int v) { if (v < kFpsCount) { s.display.fps_cap = kFpsValues[v]; play::quality_preset_edited(s.display, play::QualityField::FrameLimit); } }), desktop_tunable),
     when(dynamic("Frame Rate Limit", "The highest frame rate, each a whole number of the screen's refreshes (even frames). Lower keeps a hot phone running evenly.",
-                 fps_text, fps_max, fps_get, fps_set), nxrt::host_is_phone),
-    choice("Even Frame Pacing", "With VSync, run at an even divisor of the refresh rate (Steam Deck: 30 instead of 40).", kOffOn, 2,
-           [](const S& s) { return static_cast<int>(s.display.fps_snap == "true" || (s.display.fps_snap == "auto" && (nxrt::host_is_steam_deck() || nxrt::host_is_phone()))); },
-           [](S& s, int v) { s.display.fps_snap = v ? "true" : "false"; }),
+                 fps_text, fps_max, fps_get, fps_set), phone),
+    when(choice("Even Frame Pacing", "With VSync, run at an even divisor of the refresh rate (Steam Deck: 30 instead of 40).", kOffOn, 2,
+           [](const S& s) { return static_cast<int>(s.display.fps_snap == "true" || (s.display.fps_snap == "auto" && (nxrt::host_is_steam_deck() || phone()))); },
+           [](S& s, int v) { s.display.fps_snap = v ? "true" : "false"; }), tunable),
     when(autonum("Render Scale", "The game's resolution; 100% is 1920 x 1080. Auto follows the window.", 76, "%.0f%%", 20, 5,
             [](const S& s) { return s.display.render_scale <= 0 ? 0 : std::clamp((s.display.render_scale - 20) / 5, 1, 76); },
-            [](S& s, int v) { s.display.render_scale = v <= 0 ? 0 : 20 + v * 5; play::quality_preset_edited(s.display, play::QualityField::RenderScale); }, true), not_phone),
+            [](S& s, int v) { s.display.render_scale = v <= 0 ? 0 : 20 + v * 5; play::quality_preset_edited(s.display, play::QualityField::RenderScale); }, true), desktop_tunable),
     when(live_row(dynamic("Resolution", "The 3D picture's resolution, in percent of the screen; menus and text stay sharp. Changes at once (an entry marked next start: after a restart).", res_text, res_max,
                           res_get, res_set)), nxrt::host_is_phone),
     // a phone's Dynamic Resolution sits with its Resolution row (the Graphics tab's copy is left out there)
@@ -260,63 +284,69 @@ constexpr Row kDisplay[] = {
 
 const Row kPerformance[] = {
     when(dynamic("Upscaler", "How the picture is enlarged from a lower resolution. FSR 3, DLSS and SGSR 2 build a sharper picture from several frames (DLSS and DLAA apply after a restart).",
-                 upscaler_text, upscaler_max, upscaler_get, upscaler_set), not_phone),
-    when(number("Sharpness", "How much FSR 1, FSR 3 or SGSR 2 sharpens the picture.", 0, 20, "%.2f", 0, 0.05, ROW_STEP(extras.upscale.sharpness, 0.0, 0.05)), not_phone),
+                 upscaler_text, upscaler_max, upscaler_get, upscaler_set), desktop_tunable),
+    when(number("Sharpness", "How much FSR 1, FSR 3 or SGSR 2 sharpens the picture.", 0, 20, "%.2f", 0, 0.05, ROW_STEP(extras.upscale.sharpness, 0.0, 0.05)), desktop_tunable),
     // a phone's Upscaler and its Sharpness sit here too, at the same place as the desktop's (the Display tab keeps Resolution)
     when(with_choices(choice("Upscaler", "Sharpens the enlarged 3D picture. SGSR is recommended: cheaper and steadier. SGSR 2 builds more detail over several "
                 "frames, but costs more and can shimmer slightly while moving.", {"Off", "SGSR", "SGSR 2"}, 3, phone_upscaler_get, phone_upscaler_set),
                      phone_upscaler_choices), nxrt::host_is_phone),
     when(live_row(number("Sharpness", "How much SGSR 2 sharpens its picture; SGSR does not use it. Higher is crisper, and fine detail can shimmer more.", 0,
                          20, "%.2f", 0, 0.05, ROW_STEP(extras.upscale.sharpness, 0.0, 0.05))), nxrt::host_is_phone),
-    when(number("Scene Resolution", "Renders the 3D scene smaller and keeps the menus sharp. 100% turns it off.", 25, 100, "%.0f%%", 0, 1, ROW_INT(extras.upscale.scene_scale)), not_phone),
-    names("Anti-Aliasing", "Smooths jagged edges of the 3D scene. The menus are not filtered.", kAaNames, 5,
+    when(number("Scene Resolution", "Renders the 3D scene smaller and keeps the menus sharp. 100% turns it off.", 25, 100, "%.0f%%", 0, 1, ROW_INT(extras.upscale.scene_scale)), desktop_tunable),
+    when(names("Anti-Aliasing", "Smooths jagged edges of the 3D scene. The menus are not filtered.", kAaNames, 5,
           [](const S& s) { return static_cast<int>(s.extras.upscale.aa); },
-          [](S& s, int v) { s.extras.upscale.aa = static_cast<extras::AaMode>(v); play::quality_preset_edited(s.display, play::QualityField::AntiAliasing); }),
-    choice("Low Latency", "Reduces input delay on GPUs that support it.", {"Off", "Auto", "On", "Boost"}, 4, ROW_ENUM(extras.latency.mode, extras::LatencyMode), true),
-    names("Frames Ahead", "How many frames may wait for the screen. Fewer is more responsive.", kAheadNames, 5,
-          [](const S& s) { return s.extras.latency.frames_ahead + 1; }, [](S& s, int v) { s.extras.latency.frames_ahead = v - 1; }, true),
+          [](S& s, int v) { s.extras.upscale.aa = static_cast<extras::AaMode>(v); play::quality_preset_edited(s.display, play::QualityField::AntiAliasing); }), tunable),
+    when(choice("Low Latency", "Reduces input delay on GPUs that support it.", {"Off", "Auto", "On", "Boost"}, 4, ROW_ENUM(extras.latency.mode, extras::LatencyMode), true),
+         tunable),
+    when(names("Frames Ahead", "How many frames may wait for the screen. Fewer is more responsive.", kAheadNames, 5,
+          [](const S& s) { return s.extras.latency.frames_ahead + 1; }, [](S& s, int v) { s.extras.latency.frames_ahead = v - 1; }, true), tunable),
     choice("Frame Rate Counter", "Show the frame rate on screen.", kOffOn, 2, ROW_BOOL(fps.show)),
     choice("Counter Corner", "Where the frame rate counter sits.", {"Top Left", "Top Right", "Bottom Left", "Bottom Right"}, 4, ROW_ENUM(fps.corner, play::Corner)),
     when(choice("Counter Detail", "What the frame rate counter shows.", {"FPS", "FPS and Time", "Full"}, 3, ROW_INT(fps.detail)), not_phone),
     when(choice("Counter Detail", "What the frame rate counter shows. Full adds the 1% low, the worst frame, how hot the phone is and how busy the GPU and CPU are against the clock limits the heat sets.",
-                {"FPS", "FPS and Time", "Full"}, 3, ROW_INT(fps.detail)), nxrt::host_is_phone),
+                {"FPS", "FPS and Time", "Full"}, 3, ROW_INT(fps.detail)), phone),
     key_row("Camera aim: show the ray", "Draws camera aim's ray over the picture: the blocks it tested, the block it hit and the block it selected, with the reason in a panel at the top left. For finding aiming bugs.", settings::Key::CameraAimDebug),
 };
 
 const Row kGraphics[] = {
-    dynamic("Quality Preset", "Sets the texture options together.", preset_text, preset_max,
+    // Every row here tunes the renderer: a machine with fixed tuning shows none, and the tab has no cell in the bar there.
+    when(dynamic("Quality Preset", "Sets the texture options together.", preset_text, preset_max,
             [](const S& s) { int n = 0; const play::QualityPresetInfo* q = play::quality_presets(&n); for (int i = 0; i < n; ++i) if (s.display.quality_preset == q[i].id) return i; return n - 1; },
             [](S& s, int v) { int n = 0; const play::QualityPresetInfo* q = play::quality_presets(&n); const play::GamePlay* gp = play::game_play(); if (v < n - 1 && gp && gp->quality_preset) gp->quality_preset(q[v].id, s); }),
-    when(choice("Dynamic Resolution", "Let the game lower its resolution when the GPU falls behind.", kOffOn, 2, ROW_BOOL(display.dynamic_resolution)), not_phone),
-    names("Texture Filtering", "Sharper textures at an angle.", kAnisoNames, 5,
+         tunable),
+    when(choice("Dynamic Resolution", "Let the game lower its resolution when the GPU falls behind.", kOffOn, 2, ROW_BOOL(display.dynamic_resolution)), desktop_tunable),
+    when(names("Texture Filtering", "Sharper textures at an angle.", kAnisoNames, 5,
           [](const S& s) { return index_of(kAniso, 5, s.display.anisotropy, 0); },
-          [](S& s, int v) { s.display.anisotropy = kAniso[v]; play::quality_preset_edited(s.display, play::QualityField::Anisotropy); }),
-    names("Shadow Quality", "Makes the game's shadow maps 2x, 3x, 4x or 8x sharper per side. Ultra and Extreme cost a lot of video memory.", kShadowNames, 5,
+          [](S& s, int v) { s.display.anisotropy = kAniso[v]; play::quality_preset_edited(s.display, play::QualityField::Anisotropy); }), tunable),
+    when(names("Shadow Quality", "Makes the game's shadow maps 2x, 3x, 4x or 8x sharper per side. Ultra and Extreme cost a lot of video memory.", kShadowNames, 5,
           [](const S& s) { return static_cast<int>(s.display.shadow_quality); },
-          [](S& s, int v) { s.display.shadow_quality = static_cast<gfx::ShadowQuality>(v); play::quality_preset_edited(s.display, play::QualityField::Shadows); }),
-    number("Texture Sharpness", "Texture level of detail. Negative is sharper.", 0, 80, "%+.2f", -2, 0.05,
+          [](S& s, int v) { s.display.shadow_quality = static_cast<gfx::ShadowQuality>(v); play::quality_preset_edited(s.display, play::QualityField::Shadows); }), tunable),
+    when(number("Texture Sharpness", "Texture level of detail. Negative is sharper.", 0, 80, "%+.2f", -2, 0.05,
            [](const S& s) { return static_cast<int>(std::lround((s.display.lod_bias + 2.0) / 0.05)); },
-           [](S& s, int v) { s.display.lod_bias = -2.0 + v * 0.05; play::quality_preset_edited(s.display, play::QualityField::LodBias); }),
-    choice("Texture Compression", "Fast loads quickest; Uncompressed uses a lot of video memory.", {"Fast", "High", "Uncompressed"}, 3,
-           [](const S& s) { return key_index(kAstcKeys, 3, s.display.astc_quality); }, [](S& s, int v) { s.display.astc_quality = kAstcKeys[v]; }, true),
-    choice("Faster GPU Memory", "Uses more video memory for smoother drawing.", kOffOn, 2, ROW_BOOL(display.fast_gpu_memory), true),
-    choice("Constants in Video Memory", "Auto helps graphics cards under 8 GB. Off: read them from system memory as before.", {"Auto", "On", "Off"}, 3,
+           [](S& s, int v) { s.display.lod_bias = -2.0 + v * 0.05; play::quality_preset_edited(s.display, play::QualityField::LodBias); }), tunable),
+    when(choice("Texture Compression", "Fast loads quickest; Uncompressed uses a lot of video memory.", {"Fast", "High", "Uncompressed"}, 3,
+           [](const S& s) { return key_index(kAstcKeys, 3, s.display.astc_quality); }, [](S& s, int v) { s.display.astc_quality = kAstcKeys[v]; }, true), tunable),
+    when(choice("Faster GPU Memory", "Uses more video memory for smoother drawing.", kOffOn, 2, ROW_BOOL(display.fast_gpu_memory), true), tunable),
+    when(choice("Constants in Video Memory", "Auto helps graphics cards under 8 GB. Off: read them from system memory as before.", {"Auto", "On", "Off"}, 3,
            [](const S& s) { return key_index(kUniformSnapshotKeys, 3, s.display.uniform_snapshot); },
-           [](S& s, int v) { s.display.uniform_snapshot = kUniformSnapshotKeys[v]; }, true),
-    choice("Fewer GPU Waits", "Skips pipeline waits that are not needed.", kOffOn, 2, ROW_BOOL(display.fewer_gpu_waits), true),
-    choice("Prepare Shaders", "Builds known shaders early to reduce stutter.", kOffOn, 2, ROW_BOOL(display.shader_prewarm), true),
+           [](S& s, int v) { s.display.uniform_snapshot = kUniformSnapshotKeys[v]; }, true), tunable),
+    when(choice("Fewer GPU Waits", "Skips pipeline waits that are not needed.", kOffOn, 2, ROW_BOOL(display.fewer_gpu_waits), true), tunable),
+    when(choice("Prepare Shaders", "Builds known shaders early to reduce stutter.", kOffOn, 2, ROW_BOOL(display.shader_prewarm), true), tunable),
 };
 
 const Row kPicture[] = {
-    choice("HDR", "High dynamic range output on a display that supports it.", {"Off", "Auto", "On", "Native"}, 4, ROW_ENUM(extras.hdr.mode, extras::HdrMode), true),
-    choice("HDR Format", "The HDR signal sent to the display.", {"Auto", "HDR10", "scRGB"}, 3, ROW_ENUM(extras.hdr.format, extras::HdrFormat), true),
-    autonum("Peak Brightness", "The brightest the display can go in HDR.", 197, "%.0f nits", 150, 50,
-            [](const S& s) { return s.extras.hdr.peak_nits <= 0 ? 0 : std::clamp(static_cast<int>(std::lround((s.extras.hdr.peak_nits - 150) / 50.0)), 1, 197); },
-            [](S& s, int v) { s.extras.hdr.peak_nits = v <= 0 ? 0 : 150 + v * 50; }),
-    autonum("Paper White", "The brightness of white in HDR.", 43, "%.0f nits", 70, 10,
-            [](const S& s) { return s.extras.hdr.paper_white_nits <= 0 ? 0 : std::clamp(static_cast<int>(std::lround((s.extras.hdr.paper_white_nits - 70) / 10.0)), 1, 43); },
-            [](S& s, int v) { s.extras.hdr.paper_white_nits = v <= 0 ? 0 : 70 + v * 10; }),
-    number("Highlight Boost", "How far highlights reach toward peak brightness.", 0, 40, "%.2f", 0, 0.05, ROW_STEP(extras.hdr.highlight_boost, 0.0, 0.05)),
+    when(choice("HDR", "High dynamic range output on a display that supports it.", {"Off", "Auto", "On", "Native"}, 4, ROW_ENUM(extras.hdr.mode, extras::HdrMode), true),
+         hdr_output),
+    when(choice("HDR Format", "The HDR signal sent to the display.", {"Auto", "HDR10", "scRGB"}, 3, ROW_ENUM(extras.hdr.format, extras::HdrFormat), true), hdr_format),
+    when(autonum("Peak Brightness", "The brightest the display can go in HDR.", 197, "%.0f nits", 150, 50,
+                 [](const S& s) { return s.extras.hdr.peak_nits <= 0 ? 0 : std::clamp(static_cast<int>(std::lround((s.extras.hdr.peak_nits - 150) / 50.0)), 1, 197); },
+                 [](S& s, int v) { s.extras.hdr.peak_nits = v <= 0 ? 0 : 150 + v * 50; }),
+         hdr_output),
+    when(autonum("Paper White", "The brightness of white in HDR.", 43, "%.0f nits", 70, 10,
+                 [](const S& s) { return s.extras.hdr.paper_white_nits <= 0 ? 0 : std::clamp(static_cast<int>(std::lround((s.extras.hdr.paper_white_nits - 70) / 10.0)), 1, 43); },
+                 [](S& s, int v) { s.extras.hdr.paper_white_nits = v <= 0 ? 0 : 70 + v * 10; }),
+         hdr_output),
+    when(number("Highlight Boost", "How far highlights reach toward peak brightness.", 0, 40, "%.2f", 0, 0.05, ROW_STEP(extras.hdr.highlight_boost, 0.0, 0.05)), hdr_output),
     Row{"Color Preset", "Neutral is the game's own picture.", {"Neutral", "Vivid", "Custom"}, 3, 0, 0, nullptr, 0, 0, nullptr, nullptr, nullptr, nullptr,
         [](const S& s) { extras::PictureSettings v; extras::picture_preset("vivid", &v); const auto& p = s.extras.picture; if (p.neutral()) return 0; return p.contrast == v.contrast && p.saturation == v.saturation && p.black == v.black && p.gamma == v.gamma && p.brightness == v.brightness ? 1 : 2; },
         [](S& s, int v) { if (v < 2) extras::picture_preset(v ? "vivid" : "neutral", &s.extras.picture); }, false, true},
@@ -368,23 +398,33 @@ private:
 PlayBindingKey g_mouse_mode_key{"Mouse Mode Key", play::Act::MouseMode};
 PlayBindingKey g_save_key{"Quick Save Key", play::Act::Save, true};
 
+// Button Icons sits in Keyboard & Mouse, or on a machine played with a pad only in Controller (that tab then has its 13 rows).
+constexpr Row kButtonIcons = names("Button Icons", "The button icons in prompts. Automatic follows the last device used.", kPromptNames,
+                               static_cast<uint8_t>(std::size(kPromptNames)), ROW_ENUM(prompts.style, play::PromptStyle));
+// [pad] label_abxy: 0 takes the Switch's buttons by position, 1 by letter (the Xbox A at the bottom presses the game's A). On the PS5 that is
+// which DualSense button confirms: Circle (where the Switch's A sits) or Cross.
+constexpr const char* kFaceButtonsNames[4] = {facts::kOnPS5 ? "Circle Confirms" : "Switch", facts::kOnPS5 ? "Cross Confirms" : "Xbox"};
+constexpr const char* kFaceButtonsDesc = facts::kOnPS5 ? "The button that confirms: Circle, where the Switch's A sits, or Cross, as on PlayStation."
+                                                       : "Switch keeps the buttons by position, Xbox by their letters.";
 #define SENS(p) [](const S& s) { return static_cast<int>(std::lround(play::source_sens(s.mouse.p) * 10.0)); }, [](S& s, int v) { s.mouse.p = play::rad_per_count(v / 10.0); }
 const Row kMouse[] = {
-    number("Horizontal Sensitivity", "How fast the mouse turns the camera sideways.", 1, 200, "%.1f", 0, 0.1, SENS(yaw_rad)),
-    number("Vertical Sensitivity", "How fast the mouse tilts the camera.", 1, 200, "%.1f", 0, 0.1, SENS(pitch_rad)),
-    choice("Invert Vertical", "Moving the mouse up looks down.", kOffOn, 2, ROW_BOOL(mouse.invert_y)),
-    choice("Invert Horizontal", "Moving the mouse left looks right.", kOffOn, 2, ROW_BOOL(mouse.invert_x)),
-    choice("Mouse Pointer in Menus", "Use the mouse as a pointer: hover, click, right click, wheel.", kOffOn, 2, ROW_BOOL(mouse.menu_cursor)),
-    names("Button Icons", "The button icons in prompts. Automatic follows the last device used.", kPromptNames, static_cast<uint8_t>(std::size(kPromptNames)), ROW_ENUM(prompts.style, play::PromptStyle)),
-    capture_row("Mouse Mode Key", "Turns the Joy-Con 2 mouse mode on and off (point and click to place and break). To change it, press left or right on this row (or click it), then press the new key or mouse button. Esc cancels.",
-                g_mouse_mode_key),
-    capture_row("Quick Save Key", "Saves while you play. Press left or right on this row (or click it), then press a keyboard key. It replaces that key's action in play. Esc cancels.", g_save_key),
+    when(number("Horizontal Sensitivity", "How fast the mouse turns the camera sideways.", 1, 200, "%.1f", 0, 0.1, SENS(yaw_rad)), keyboard_mouse),
+    when(number("Vertical Sensitivity", "How fast the mouse tilts the camera.", 1, 200, "%.1f", 0, 0.1, SENS(pitch_rad)), keyboard_mouse),
+    when(choice("Invert Vertical", "Moving the mouse up looks down.", kOffOn, 2, ROW_BOOL(mouse.invert_y)), keyboard_mouse),
+    when(choice("Invert Horizontal", "Moving the mouse left looks right.", kOffOn, 2, ROW_BOOL(mouse.invert_x)), keyboard_mouse),
+    when(choice("Mouse Pointer in Menus", "Use the mouse as a pointer: hover, click, right click, wheel.", kOffOn, 2, ROW_BOOL(mouse.menu_cursor)), keyboard_mouse),
+    when(kButtonIcons, keyboard_mouse),
+    when(capture_row("Mouse Mode Key", "Turns the Joy-Con 2 mouse mode on and off (point and click to place and break). To change it, press left or right on this row (or click it), then press the new key or mouse button. Esc cancels.",
+                     g_mouse_mode_key), keyboard_mouse),
+    when(capture_row("Quick Save Key", "Saves while you play. Press left or right on this row (or click it), then press a keyboard key. It replaces that key's action in play. Esc cancels.", g_save_key),
+         keyboard_mouse),
 };
 
 const Row kController[] = {
+    when(kButtonIcons, keyboard_mouse_free),   // a machine played with a pad only: here, and its Keyboard & Mouse tab goes
     dynamic("Controller", "The controller that plays. All lets every connected controller play; pick one when other controllers on this PC belong to someone else.",
             controller_text, controller_max, ROW_INT(pad.controller)),
-    choice("Face Buttons", "Switch keeps the buttons by position, Xbox by their letters.", {"Switch", "Xbox"}, 2, ROW_BOOL(pad.label_abxy)),
+    choice("Face Buttons", kFaceButtonsDesc, kFaceButtonsNames, 2, ROW_BOOL(pad.label_abxy)),
     number("Left Stick Dead Zone", "Ignores small movements of the left stick.", 0, 50, "%.0f%%", 0, 1, ROW_PCT(pad.stick_deadzone)),
     number("Right Stick Dead Zone", "Ignores small movements of the right stick.", 0, 50, "%.0f%%", 0, 1, ROW_PCT(pad.right_deadzone)),
     number("Left Stick Range", "How much of the stick's travel counts as full. Lower it for a worn stick.", 50, 100, "%.0f%%", 0, 1, ROW_PCT(pad.stick_max)),
@@ -429,12 +469,13 @@ constexpr Row kInventory[] = {
 
 }  // namespace
 
-// Display holds more rows than a tab's slots, split by machine: a phone leaves out the not_phone rows, any other machine the phone rows.
+// Display holds more rows than a tab's slots, split by machine: a phone leaves out the not_phone and desktop_tunable rows, any other
+// machine the phone rows.
 template <size_t N>
 constexpr size_t most_shown(const Row (&r)[N]) {
     size_t phone = 0, other = 0;
     for (const Row& x : r) {
-        phone += x.shown != &not_phone;
+        phone += x.shown != &not_phone && x.shown != &desktop_tunable;
         other += x.shown != &nxrt::host_is_phone;
     }
     return std::max(phone, other);

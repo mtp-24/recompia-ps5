@@ -36,6 +36,7 @@
 #include "ui/pkp_box_tabs.h"
 #include "render/pkp_taa.h"
 #include "ui/pkp_title.h"
+#include "ui/pkp_title_screen.h"
 
 #include <algorithm>
 #include <array>
@@ -73,8 +74,8 @@ constexpr uint64_t kFrameUpdate = 0x1fdcde4;
 //                       a release package builds without; the registry has no stub for them)
 //   shoulder_camera    a port() row on purpose: the repo owner chose no on/off switch, since its two distances at 0 are the game's own camera
 //   aim_debug           camera aim's debug view: a port() row (a debugging key, not a mod); aim reports to it through its calls
-//   title, sort, craft  key guide clients (pkp_key_guide.h): they add themselves at install, and the key guide's callbacks run in that
-//                       order
+//   title, sort, craft, key guide clients (pkp_key_guide.h): they add themselves at install, and the key guide's callbacks run in that
+//   title_screen        order (title_screen only watches which widget shows the title's set)
 //   key_guide           after its clients: its install registers the hooks they need
 //   options             after title: title's frame callback runs first
 //   item_edit           no hooks and no callbacks: the Options screen's Items tab calls it when it opens and commits (pkp_item_edit.h)
@@ -112,6 +113,7 @@ constexpr Entry kEntries[] = {
     mod(&kJumpFeature, JumpMomentum), mod(&kAimFeature, CameraAim), port(&kAimDebugFeature), mod(&kTitleFeature, TitleQuit), mod(&kSortFeature, InventorySort),
     mod(&kBoxTabsFeature, BoxTabs),   // shares Sort's screen frame; both hooks let the game frame run
     mod(&kCraftFeature, CraftSearch), mod(&kItemEditFeature, ItemEditor), mod(&kPokemonCapFeature, PokemonCap), mod(&kSaveNowFeature, SaveNow),
+    port(&title_screen::kTitleScreenFeature),
     port(&key_guide::kKeyGuideFeature),
     port(&kOptionsFeature),
     port(&kPlayTimeFeature),

@@ -217,7 +217,7 @@ std::pair<uint32_t, uint32_t> totals(const Record& r) {
 
 // ---- the files ----
 
-std::filesystem::path file_of(const Key& k) { return save_files::save_dir() / "bags" / (hex(k) + ".bin"); }
+std::filesystem::path file_of(const Key& k) { return save_files::save_dir() / save_files::kBagsFolder / (hex(k) + ".bin"); }
 
 bool read_file(const Key& k, Record* out) {
     std::string b;

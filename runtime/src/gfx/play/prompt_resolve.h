@@ -103,7 +103,8 @@ std::string pad_pack_fallback(const std::string& name);
 
 // Which style "auto" shows: keyboard and mouse once the last input came from them, else the kind of the pad used last.
 // Pad kinds are input::PadKind values: 0 other, 1 Xbox, 2 PlayStation, 3 Switch, 4 Steam. connected_pad_kind is -1 without a pad. Before any
-// input: the first pad if one is connected, else the keyboard.
+// input: the first pad if one is connected, else the keyboard (a handheld or a machine without a keyboard and mouse: the machine's own
+// pad, HostProfile::own_pad_kind, else Xbox).
 enum class LastDevice : uint8_t { None, KeyboardMouse, Pad };
 PromptStyle auto_style(LastDevice last, int last_pad_kind, int connected_pad_kind);
 

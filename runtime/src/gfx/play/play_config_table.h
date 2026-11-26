@@ -60,6 +60,11 @@ struct SettingDef {
     const char* fallback = nullptr;                   // a key of the section whose value this one takes when the file has that one and not this one
     const char* nxrt_key = nullptr;                   // "section.key" of nxrt.ini / the game ini (or its NXRT_ variable) that wins over this one
     const char* doc = nullptr;                        // one line for the docs and the launcher
+    // The machine tunes it itself where its tuning is fixed (nxrt/host_device.h HostProfile::fixed_tuning: the PS5): the settings pages
+    // there offer no row for it, and a file below the current [meta] tuning_rev takes the factory value (play_config_migrate.cpp).
+    // The flags match the rows pkp_options_rows.cpp hides there (tunable, desktop_tunable). Flagging a key later is a new tuning_rev:
+    // files already at the current one keep their value of it.
+    bool machine_tuned = false;
 };
 
 // The sections of the file in the order the writer writes them. Rows: the table's rows. PadMap, Switch: their own code.

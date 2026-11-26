@@ -18,8 +18,15 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
+
+// SuspendThread / GetThreadContext on a running thread by a stop signal (os_posix_suspend.cpp): the hosts with no mach
+// thread_suspend, Linux and the PS5.
+#if defined(__linux__) || defined(NXRT_PS5)
+#define NXOS_SIGNAL_STOP 1
+#endif
 
 namespace nxos {
 
@@ -72,13 +79,25 @@ struct ThreadObj : Obj {
     std::atomic<int> priority{0};
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    uint64_t cpu_ns = 0;
-#if defined(__linux__)
+    uint64_t cpu_ns = 0;            // the CPU time it used, once it has exited (under the known-threads lock, os_posix_thread.cpp)
+    uint64_t created_ft = 0;        // FILETIME when it started (or first had a thread id)
+    pthread_t self_th{};            // pthread_self() of the thread itself, and `running` once it is known (under the known-threads lock)
+    bool running = false;
+    std::atomic<uint64_t> published_ns{0};   // its own CPU time as it last recorded it (nxos_publish_thread_cpu), where no other thread can read it
+#if defined(NXOS_SIGNAL_STOP)
     // SuspendThread on a running thread (os_posix_suspend.cpp): the stop signal's handler saves the registers here and
-    // waits on `sig_state` until ResumeThread lets it go. `sig_depth` counts the SuspendThread calls while it is stopped;
-    // `sig_tid` is the kernel thread id the signal goes to (0 until the thread runs).
+    // waits on `sig_state` until ResumeThread lets it go. `sig_depth` counts the SuspendThread calls while it is stopped.
+    // The signal goes to `sig_tid`, the kernel thread id (Linux, tgkill), or to `sig_th` once `sig_ready` (the PS5,
+    // pthread_kill). The thread sets them itself: sig_tid and sig_th when it starts (note_stop_target), sig_ready when it says
+    // it may be stopped (nxos_thread_allow_stop, nx_os_thread.h). As it ends it clears sig_tid / sig_ready under sig_mu
+    // (withdraw_stop_target), which a suspender holds from its check to the end of the stop.
     std::atomic<int> sig_state{0};
+#if defined(__linux__)
     std::atomic<pid_t> sig_tid{0};
+#else
+    pthread_t sig_th{};
+    std::atomic<bool> sig_ready{false};
+#endif
     int sig_depth = 0;
     pthread_mutex_t sig_mu = PTHREAD_MUTEX_INITIALIZER;
     uint64_t sig_pc = 0, sig_sp = 0, sig_fp = 0, sig_lr = 0;
@@ -88,7 +107,7 @@ struct ThreadObj : Obj {
     ~ThreadObj() override {
         pthread_mutex_destroy(&mu);
         pthread_cond_destroy(&cv);
-#if defined(__linux__)
+#if defined(NXOS_SIGNAL_STOP)
         pthread_mutex_destroy(&sig_mu);
 #endif
     }
@@ -206,8 +225,15 @@ void consume(Obj* o);
 DWORD self_tid();
 ThreadObj* self_thread();   // the calling thread's object, created on first use
 ThreadObj* thread_if_known();   // the calling thread's object, or nullptr; never allocates (callable from a signal handler)
+// Every thread that has a thread id and has not ended (the snapshot, OpenThread), under known_mu(); each entry holds a reference.
+std::mutex& known_mu();
+std::vector<ThreadObj*>& known();
+uint64_t thread_cpu_of(ThreadObj* t);   // its CPU time so far, ns (GetThreadTimes, QueryThreadCycleTime); takes known_mu()
+#if defined(NXRT_PS5)
+void touch_thread_locals();   // t_tid / t_self allocated now (emulated TLS), before the thread can fault (nxos_install_altstack)
+#endif
 
-#if defined(__linux__)
+#if defined(NXOS_SIGNAL_STOP)
 // ---- stopping a running thread (os_posix_suspend.cpp) --------------------------------------------------------------
 // SuspendThread / ResumeThread / GetThreadContext for a thread that is running: a signal stops it in its handler. *prev
 // is the Win32 previous suspend count. signal_suspend: false when the thread is not running or did not stop in time;
@@ -216,7 +242,9 @@ ThreadObj* thread_if_known();   // the calling thread's object, or nullptr; neve
 bool signal_suspend(ThreadObj* t, DWORD* prev);
 bool signal_resume(ThreadObj* t, DWORD* prev);
 bool signal_context(ThreadObj* t, CONTEXT* ctx);
-void note_kernel_tid(ThreadObj* t);   // on the thread itself, when it starts
+void note_stop_target(ThreadObj* t);   // on the thread itself, when it starts: where the stop signal is sent
+void withdraw_stop_target(ThreadObj* t);   // on the thread itself, as it ends (mark_ended): no longer a target, the signal blocked
+ThreadObj* thread_for_signal();        // the calling thread's object for the handler, without emulated TLS (os_posix_thread.cpp)
 #endif
 
 // ---- shared conversion helpers (os_posix.cpp) --------------------------------------------------------------------

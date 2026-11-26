@@ -18,10 +18,16 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 11)
 
 # Native targets: Windows x64 (the shipped build), Apple Silicon macOS (docs/macos-port.md), Linux x86-64
-# (docs/linux-port.md) and Android arm64-v8a. Everything else is unsupported. NXRT_LINUX means a Linux kernel, as the compiler's
-# __linux__ does: glibc desktops and Android's bionic alike. NXRT_ANDROID adds what bionic and an app process do differently.
+# (docs/linux-port.md), Android arm64-v8a and the PS5 (a homebrew title, cmake/ps5_toolchain.cmake). Everything else is
+# unsupported. NXRT_LINUX means a Linux kernel, as the compiler's __linux__ does: glibc desktops and Android's bionic alike.
+# NXRT_ANDROID adds what bionic and an app process do differently.
 if(WIN32)
     set(NXRT_WINDOWS TRUE)
+elseif(PS5)
+    # The console's kernel is FreeBSD-derived (x86-64, Zen 2) and the title links against its libkernel and the payload SDK's libc and
+    # libc++ (cmake/ps5_toolchain.cmake). The POSIX shim serves it with NXRT_PS5 arms; the memory backend (src/os/os_ps5_vm.cpp), the
+    # platform layer (src/gfx/platform_ps5.cpp) and the audio sink (src/services/audio_ps5.cpp) are its own.
+    set(NXRT_PS5 TRUE)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
     if(ANDROID)
         # The NDK toolchain file (CMakePresets.json android-ndk) sets ANDROID; only arm64-v8a has the AArch64 atomics the lifted
@@ -48,7 +54,7 @@ elseif(APPLE)
                                                            "backend are comfortable at 13")
     endif()
 else()
-    message(FATAL_ERROR "nxrt targets native Windows x64, Apple Silicon macOS, Linux (x86-64, aarch64) and Android arm64 only")
+    message(FATAL_ERROR "nxrt targets native Windows x64, Apple Silicon macOS, Linux (x86-64, aarch64), Android arm64 and the PS5 only")
 endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/guest_layout.cmake")   # the target's guest base (NXRT_GUEST_BASE), when not the canonical one
 
@@ -74,6 +80,9 @@ else()
     # -std=c11 / -std=c++20 with extensions off define __STRICT_ANSI__, which turns all of them off. _GNU_SOURCE turns them on for
     # the whole tree, C and C++ alike (third_party/pokopia-coop is strict C11 and needs it most); macOS ignores the macro.
     add_compile_definitions(NXRT_POSIX=1 _GNU_SOURCE=1)
+endif()
+if(NXRT_PS5)
+    add_compile_definitions(NXRT_PS5=1)   # the platform arms in src/os and the few outside it (__PROSPERO__ is clang's own name for it)
 endif()
 
 option(NXRT_BUILD_GFX "Build the graphics shell (SDL3 + Vulkan + NVN front end, src/gfx, cmake/gfx.cmake)" ON)
@@ -117,6 +126,13 @@ else()
     endif()
     # album.cpp (caps:su) stays: its PNG writer has an ImageIO branch on macOS and a zlib one (third_party/miniz) on Linux.
 endif()
+if(NOT NXRT_PS5)
+    # The PS5's own backends: the memory backend on direct memory (src/os/os_vm.h) and the sceAudioOut sink.
+    list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/os/os_ps5_[^/]*\\.cpp$")
+    list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/services/audio_ps5\\.cpp$")
+else()
+    list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/os/os_posix_vm\\.cpp$")   # the mmap memory backend: os_ps5_vm.cpp instead
+endif()
 add_library(nxrt STATIC ${NXRT_SOURCES})
 target_include_directories(nxrt PUBLIC include)
 target_compile_definitions(nxrt PUBLIC NXRT_TESTTOOLS=$<BOOL:${NXRT_TESTTOOLS}>)
@@ -149,11 +165,13 @@ if(NOT NXRT_WINDOWS)
     # `<windows.h>` and the other Win32 SDK headers resolve to src/os/compat/, which forward to the shim. Only on the non-Windows target,
     # so the Windows build keeps using the real SDK headers byte for byte.
     target_include_directories(nxrt PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/os" "${CMAKE_CURRENT_SOURCE_DIR}/src/os/compat")
-    if(NXRT_ANDROID)
-        # The NDK r28 libc++ has no std::atomic_ref; the compat header supplies the members the tree uses (and is empty where the
-        # library has it). Every target that compiles runtime code links nxrt, so it reaches all of them.
+    if(NXRT_ANDROID OR NXRT_PS5)
+        # The NDK r28 libc++ and the PS5 payload SDK's libc++ 18 have no std::atomic_ref; the compat header supplies the members the
+        # tree uses (and is empty where the library has it). Every target that compiles runtime code links nxrt, so it reaches all of them.
         target_compile_options(nxrt PUBLIC
             "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/os/compat/atomic_ref_compat.h>")
+    endif()
+    if(NXRT_ANDROID)
         # ARMv8.2: the LSE atomics inline (no __aarch64_* helper call per atomic operation: the locks, counters and caches of the hot
         # paths). The game library already needs it (pkp_build.py --target android-arm64), and every phone that runs the game has it.
         target_compile_options(nxrt PUBLIC "-march=armv8.2-a")
@@ -175,6 +193,8 @@ if(NOT NXRT_WINDOWS)
         # The Windows sources name their import libraries with #pragma comment(lib, ...); clang turns that into an ELF .deplibs
         # entry, which lld (unlike GNU ld, and unlike Apple's linker) tries to resolve. They mean nothing off Windows.
         target_link_options(nxrt PUBLIC "-Wl,--no-dependent-libraries")
+    elseif(NXRT_PS5)
+        # Nothing to name: tools/ps5/ps5_link.py links the title against the console's libc, libkernel and the system libraries.
     else()
         # Linux: dlopen/dlsym (plugins, the Vulkan loader) and pthreads. Both live in libc on a current glibc; naming them
         # keeps older glibc and other libc implementations working.
@@ -186,11 +206,11 @@ if(NOT NXRT_WINDOWS)
     target_include_directories(nxrt_bc7enc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/bc7enc")
     set_target_properties(nxrt_bc7enc PROPERTIES C_STANDARD 11)
     target_link_libraries(nxrt PRIVATE nxrt_bc7enc)
-    # ASTC decoding. Metal samples ASTC natively, so macOS never needs a decoder; Vulkan on Linux does (no desktop GPU exposes
-    # ASTC), and the game's textures are ASTC. ARM astcenc (Apache-2.0, vendored for tools/textures) decompresses to RGBA8, which
+    # ASTC decoding. Metal samples ASTC natively, so macOS never needs a decoder; Vulkan on Linux and the PS5 does (no desktop or
+    # AMD console GPU exposes ASTC), and the game's textures are ASTC. ARM astcenc (Apache-2.0, vendored for tools/textures) decompresses to RGBA8, which
     # a2b_encode_bc7 then compresses with bc7enc above. Decompressor-only build: a transcode never re-encodes ASTC.
     set(NXRT_ASTCENC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tools/textures/third_party/astc-encoder")
-    if(NXRT_LINUX AND EXISTS "${NXRT_ASTCENC_DIR}/CMakeLists.txt")
+    if((NXRT_LINUX OR NXRT_PS5) AND EXISTS "${NXRT_ASTCENC_DIR}/CMakeLists.txt")
         set(ASTCENC_CLI OFF CACHE BOOL "" FORCE)
         set(ASTCENC_DECOMPRESSOR ON CACHE BOOL "" FORCE)
         set(ASTCENC_ISA_SSE2 OFF CACHE BOOL "" FORCE)
@@ -224,7 +244,7 @@ add_subdirectory(third_party/pokopia-coop)   # [net] protocol = native: the pare
 target_link_libraries(nxrt PRIVATE pokopia_coop)
 include(cmake/guest_segment.cmake)   # macOS: reserve the guest address space in the executable's Mach-O header
 add_subdirectory(third_party/miniz)   # zlib streams (MIT): the game save repair, games/pkp/core/pkp_save_uuid.cpp
-if(NXRT_LINUX)
+if(NXRT_LINUX OR NXRT_PS5)
     target_link_libraries(nxrt PRIVATE nxrt_miniz)   # album.cpp's PNG writer (services/album.cpp)
 endif()
 add_subdirectory(third_party/modtopia)   # the Modtopia mod loader core (MIT, C11): the mods host, src/mods/ (nxrt/mods.h)
@@ -257,6 +277,17 @@ if(NXRT_WINDOWS AND TARGET mpr_launcher AND TARGET nxrt_game_${NXRT_LAUNCHER_GAM
     target_link_options(mpr_launcher PRIVATE /MANIFEST:NO)   # launcher.rc carries the manifest
 endif()
 
+
+# Developer tool, in no package: what the runtime's .nup reader makes of a package (apps/nup_list.cpp), for tools/ps5/make_nup.py's check.
+add_executable(nxrt_nup_list EXCLUDE_FROM_ALL apps/nup_list.cpp)
+target_link_libraries(nxrt_nup_list PRIVATE nxrt)
+# Developer tool, in no package: the runtime's shader cache reading every shader of a loose cache back from a shader archive
+# (apps/shader_archive_check.cpp), for tools/ps5/pack_shaders.py's check. It uses the cache's own header (src/gfx/nvn/nvn_shaders.h).
+if(NXRT_BUILD_GFX)
+    add_executable(nxrt_shader_archive_check EXCLUDE_FROM_ALL apps/shader_archive_check.cpp)
+    target_link_libraries(nxrt_shader_archive_check PRIVATE nxrt_gfx)
+    target_include_directories(nxrt_shader_archive_check PRIVATE src/gfx/nvn src/gfx)
+endif()
 
 # Developer tool, in no package: the controls.ini docs (docs/CONFIG.md) and the launcher's schema (docs/controls_schema.json) written from
 # the settings table with one game's factory defaults (its data library, docs/GAME_BOUNDARY.md). scripts/gen_settings_doc.ps1 runs it.

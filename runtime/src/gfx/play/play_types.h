@@ -202,6 +202,9 @@ struct DisplaySettings {
     std::string astc_quality = "high";   // ASTC texture quality on this GPU: fast, high or uncompressed (RGBA8, lots of video memory); becomes [gfx] astc_quality at the next start unless the ini or the environment set it
     // The display the window lives on, 1-based in the system's order; 0 = automatic (wherever the window opens). Applied live (the window moves).
     int monitor = 0;
+    // [display] refresh_rate: 60 or 120, the refresh the output opens at where the title picks it at start (host_profile().refresh_choice:
+    // the PS5, 120 where the TV takes it); platform::InitOptions::refresh_hz at the next start. A desktop's window system ignores it.
+    int refresh_rate = 60;
 };
 
 // ---- quality presets ([display] quality_preset, the F1 Graphics page) ------------------------------------------------------------
@@ -294,7 +297,12 @@ struct Settings {
     int defaults_rev = 0;
     // [meta] display_rev: the display defaults a file has been brought to (0 when the file has no [meta]). macOS turns vsync on once for
     // a file below 1 (a Windows controls.ini has it off, and without it MoltenVK presents mid-refresh); a player who turns it off keeps it off.
+    // Only macOS changes it.
     int display_rev = 0;
+    // [meta] tuning_rev: the revision of the keys a machine with fixed tuning sets itself (0 when the file has no [meta]). The PS5 puts
+    // them back to its factory values once for a file below 1 (play_config_migrate.cpp apply_fixed_tuning_revision); only such a
+    // machine raises it, and every other machine writes 0 (it lets the player set those keys). A counter apart from display_rev, so a file moved between machines still gets each machine's own revisions.
+    int tuning_rev = 0;
     // Transient, never written to the file: set by load_settings when it upgraded an older file, so the caller can keep a .bak and save.
     bool migrated = false;
     std::string migration_added;   // transient: the bindings the upgrade added, for the log line
@@ -365,7 +373,7 @@ const char* key_wheel_cycles();
 //   [timing]   tap_ms hold_ms double_ms pulse_ms
 //   [display]  window_mode vsync fps_limit (number, 0 = unlimited, auto = refresh rate; fps_cap is read too) width height keep_aspect render_scale render_width render_height aspect fov_offset
 //              dynamic_resolution anisotropy lod_bias bloom chromatic_aberration fast_gpu_memory fewer_gpu_waits shader_prewarm uniform_snapshot (auto on off) astc_quality (fast high uncompressed)
-//              monitor (auto or the display's number, 1 = the first)
+//              monitor (auto or the display's number, 1 = the first) refresh_rate (60 or 120, where the title picks the output's refresh: the PS5)
 //   [hdr]      mode (off auto on) format (auto hdr10 scrgb) peak_nits (0 = auto, else 200..10000) paper_white_nits (0 = auto, else
 //              80..500) highlight_boost (0..2)
 //   [upscale]  mode (off fsr1 nis, and fsr3 dlss xess kept but not used; spatial = fsr1) sharpness (0..1) fsr_dll dlss_dll (paths, kept verbatim)
@@ -385,10 +393,14 @@ const char* key_wheel_cycles();
 //                      ctx is a context name (all play map menu). The same input may appear several times in a section.
 //   A game with a GameVocabulary may rename the actions and contexts.
 // Unknown sections/keys are ignored with a warning in *warnings (not an error); a malformed value of a known key is an error.
-// parse_settings starts from default_settings() and applies the text on top. If the text has any [bindings.*] section, the default
-// bindings are dropped first (the file is then the whole truth); a file without bindings sections keeps the default bindings.
+// parse_settings starts from the built-in settings (default_settings() on a machine with a sparse file, nxrt/host_device.h
+// host_profile) and applies the text on top. If the text has any [bindings.*] section, the default bindings are dropped first (the file is
+// then the whole truth); a file without bindings sections keeps the default bindings.
 bool parse_settings(const std::string& text, Settings* out, std::string* err, std::vector<std::string>* warnings = nullptr);
 std::string format_settings(const Settings& s);        // canonical text, parse_settings(format_settings(s)) reproduces s
+// The sparse text of a machine that asks for one: [meta], and of the rest only the lines format_settings writes differently from
+// `factory`; the [bindings.*] sections only when the bindings differ (then all of them). parse_settings of it reproduces s there.
+std::string format_settings_sparse(const Settings& s, const Settings& factory);
 // false + defaults in *out when the file is missing (err empty) or invalid (err set). *warnings (optional) gets the skipped lines: unknown
 // sections and keys, bad values of fixed keys (those keep their default; only a broken line or binding makes the file invalid).
 bool load_settings(const std::string& path, Settings* out, std::string* err, std::vector<std::string>* warnings = nullptr);

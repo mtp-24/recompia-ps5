@@ -119,6 +119,8 @@ On Android, open the game's pause menu, then **Settings**: the phone's display r
 
 F1 opens the settings in game. Middle mouse toggles Joy-Con 2 mouse mode (point and click to place and break blocks).
 
+**On a jailbroken PS5:** a native homebrew title is built from your own dump on a Mac, on Linux or on Windows through WSL2 (4K, a locked 60, HDR10 where the TV takes it). See the [PS5 guide](docs/ps5/PLAYERS.md).
+
 ### Linux, SteamOS and the Steam Deck
 
 1. Download `Recompia-<version>-linux-x86_64.tar.gz` from the [latest release](https://github.com/Dittobyte/Recompia/releases/latest) and extract it anywhere (for example your home folder).

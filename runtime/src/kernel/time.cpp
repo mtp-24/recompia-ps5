@@ -68,10 +68,10 @@ const ShortCfg& short_cfg() {
         const bool hosted = linux_kernel && (m == "sleep" || m == "wait" || (m == "auto" && (detail::address_wait_available() || host_is_handheld())));
 #else
         // No ntdll on the POSIX hosts, so NtDelayExecution (short_sleep = sleep) has no meaning there and the address wait is the only
-        // short sleep that is not a yield: the futex on Linux and the ulock on macOS, both in early_wake.cpp. auto uses it on every
-        // host that has one: a 100 us poll costs a SwitchToThread syscall per round when it yields, and with forty guest threads
-        // polling GPU fences the yields take the cores the render thread needs (45 fps before, 58 after on an M3). yield stays
-        // available as an explicit choice.
+        // short sleep that is not a yield: the futex on Linux, the ulock on macOS and the umtx on the PS5, all in early_wake.cpp. auto
+        // uses it on every host that has one: a 100 us poll costs a SwitchToThread syscall per round when it yields, and with forty
+        // guest threads polling GPU fences the yields take the cores the render thread needs (45 fps before, 58 after on an M3). yield
+        // stays available as an explicit choice.
         const bool hosted = m == "wait" || m == "auto";
 #endif
         if (hosted && m != "sleep" && detail::address_wait_available()) {

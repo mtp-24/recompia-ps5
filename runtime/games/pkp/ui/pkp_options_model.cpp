@@ -74,6 +74,7 @@ int StaticTab::def(int i) const {
 
 void StaticTab::open() {
     if (on_open_) on_open_();
+    filter();
     const S s = play::current_settings();
     for (int i = 0; i < count_; ++i) cur[i] = orig[i] = std::clamp(row_get(rows_[i], s), static_cast<int>(rows_[i].lo), row_hi(rows_[i]));
 }

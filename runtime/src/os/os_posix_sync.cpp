@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // os_posix_sync.cpp: synchronisation for src/os/nx_os.h -- SRWLOCK, CONDITION_VARIABLE, CRITICAL_SECTION, and the waitable
-// objects: WaitForSingleObject / WaitForMultipleObjects, events, (named) mutexes and semaphores. Every wait follows the one
-// rule at the top of os_posix.cpp: an atomic predicate per object, one process-wide condition variable. Waitable timers are
-// in os_posix_time.cpp.
+// objects: WaitForSingleObject / WaitForMultipleObjects, events, (named) mutexes and semaphores. SRWLOCK and CONDITION_VARIABLE
+// sleep on their own words (nxos_word_wait, os_posix_word_wait.cpp); every wait on a waitable object follows the one rule at the
+// top of os_posix.cpp: an atomic predicate per object, one process-wide condition variable. Waitable timers are in
+// os_posix_time.cpp.
 #include "nx_os_internal.h"
 
 #if !defined(_WIN32)
 
 #include <errno.h>
+#include <intrin.h>   // the shim's spin hint (compat/intrin.h)
 #include <pthread.h>
 #include <time.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,57 +23,139 @@
 using namespace nxos;
 
 // ==================================================================================================================
-// SRWLOCK: a real reader/writer lock over one pthread mutex plus one condition variable
+// SRWLOCK: a reader/writer lock in two words, the futex RwLock of Rust's standard library (library/std/src/sys/sync/rwlock/futex.rs,
+// MIT: THIRD_PARTY_NOTICES.md) without its downgrade.
 //
-// `readers` is the state: > 0 = that many shared holders, 0 = free, -1 = one exclusive holder. The exclusive holder
-// does NOT keep the mutex: SleepConditionVariableSRW needs it held to hand to pthread_cond_wait, and it releases the
-// write lock atomically by clearing `readers` and broadcasting just before the wait. A thread that wants the exclusive
-// lock always takes the mutex first, sees `readers == 0`, sets -1 and lets go; a waker that needs the exclusive lock
-// to signal cannot slip into the window between the clear and the cond_wait, because it blocks on the mutex that the
-// waiter still holds there. That is exactly the Win32 contract (a condition variable wait on an SRWLOCK must hold it
-// exclusively), and it is why no wakeup can be lost.
+// `state`: bits 0..29 the holders (the number of readers; kWriteLocked, all of them set, for the one writer), bit 30 readers wait,
+// bit 31 writers wait. A free lock is taken with one compare-exchange and released with one fetch_sub, and the release makes a
+// system call only when a waiting bit is set. Readers wait on `state` itself; writers wait on `notify`, which a release adds one to
+// before it wakes one writer, so a writer that read `notify` before it went to sleep cannot miss that wake. When writers wait, new
+// readers wait too (no writer starves behind a stream of readers), and a release wakes one writer and leaves the readers asleep,
+// or, with no writer waiting, wakes every reader. A thread that finds the lock taken spins first (kSpinRounds): the runtime's locks
+// are held for well under a microsecond (the kernel lock g_k: a few queue operations), and a park and wake-up cost ten
+// microseconds and two system calls. Unlike Rust's, a writer keeps spinning while other writers sleep and takes the lock the moment
+// it is free, ahead of the one being woken: the waiting bit stays set after a woken writer took the lock (other writers may still
+// sleep), so stopping at it would send every thread that came during that hold to sleep without spinning. Win32's SRW locks are
+// neither fair nor FIFO either; a sleeping writer is woken at every release that finds it waiting, and competes again.
 //
-// SRWLOCK and CONDITION_VARIABLE are one pointer each because static storage zeroed by the loader must be a valid
-// unlocked lock (os/sync.cpp:110 says so, and KThread::cv_storage is one void*), while a Darwin pthread_mutex_t is 64
-// bytes whose zeroed state is not initialised. The pthread objects are allocated on first use instead.
+// The Win32 contract the runtime uses: exclusive and shared modes, not recursive, released by the thread that took it (not
+// checked), and a condition variable sleeps with the lock held exclusively or shared (below).
 // ==================================================================================================================
 namespace {
 
-struct SrwImpl {
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    int readers = 0;
-};
+constexpr uint32_t kReadLocked = 1;
+constexpr uint32_t kHolders = (1u << 30) - 1;
+constexpr uint32_t kWriteLocked = kHolders;
+constexpr uint32_t kMaxReaders = kHolders - 1;
+constexpr uint32_t kReadersWaiting = 1u << 30;
+constexpr uint32_t kWritersWaiting = 1u << 31;
 
-pthread_mutex_t g_srw_init_mu = PTHREAD_MUTEX_INITIALIZER;
+// Rounds of spin hint plus a load of the lock word before a contended acquire sleeps. A `pause` is some tens of cycles on Zen 2 (the
+// PS5, the Steam Deck), so 128 rounds are roughly 2 to 4 us at 3.5 GHz: several holds of the kernel lock, far below a park and
+// wake-up. The PS5 runs the game on about 4 of its 16 hardware threads, so the holder is running and a spinner takes no time from
+// other work. An arm64 `yield` is close to free (4096 rounds take about 1.5 us on an Apple M-series core).
+#if defined(__aarch64__) || defined(__arm64__)
+constexpr int kSpinRounds = 4096;
+#else
+constexpr int kSpinRounds = 128;
+#endif
 
-SrwImpl* srw_get(SRWLOCK* lock) {
-    SrwImpl* impl = static_cast<SrwImpl*>(__atomic_load_n(&lock->impl, __ATOMIC_ACQUIRE));
-    if (impl) return impl;
-    pthread_mutex_lock(&g_srw_init_mu);
-    impl = static_cast<SrwImpl*>(lock->impl);
-    if (!impl) {
-        impl = new SrwImpl();
-        __atomic_store_n(&lock->impl, impl, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&g_srw_init_mu);
-    return impl;
+bool unlocked(uint32_t s) { return (s & kHolders) == 0; }
+bool write_locked(uint32_t s) { return (s & kHolders) == kWriteLocked; }
+bool writers_waiting(uint32_t s) { return (s & kWritersWaiting) != 0; }
+bool readers_waiting(uint32_t s) { return (s & kReadersWaiting) != 0; }
+// Not while anyone waits, even when free: a release that found waiters may be waking a writer, which goes first.
+bool read_lockable(uint32_t s) { return (s & kHolders) < kMaxReaders && !readers_waiting(s) && !writers_waiting(s); }
+
+uint32_t load(const uint32_t* w) { return __atomic_load_n(w, __ATOMIC_RELAXED); }
+// On failure *expected is the word's value, as compare_exchange gives it.
+bool cas_weak(uint32_t* w, uint32_t* expected, uint32_t desired, int order) {
+    return __atomic_compare_exchange_n(w, expected, desired, true, order, __ATOMIC_RELAXED);
+}
+bool cas(uint32_t* w, uint32_t* expected, uint32_t desired) {
+    return __atomic_compare_exchange_n(w, expected, desired, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 }
 
-pthread_mutex_t g_cv_init_mu = PTHREAD_MUTEX_INITIALIZER;
-
-pthread_cond_t* cv_get(CONDITION_VARIABLE* cv) {
-    pthread_cond_t* impl = static_cast<pthread_cond_t*>(__atomic_load_n(&cv->impl, __ATOMIC_ACQUIRE));
-    if (impl) return impl;
-    pthread_mutex_lock(&g_cv_init_mu);
-    impl = static_cast<pthread_cond_t*>(cv->impl);
-    if (!impl) {
-        impl = new pthread_cond_t();
-        pthread_cond_init(impl, nullptr);
-        __atomic_store_n(&cv->impl, impl, __ATOMIC_RELEASE);
+template <class Done>
+uint32_t spin_until(const uint32_t* state, Done done) {
+    for (int i = 0;; i++) {
+        const uint32_t s = load(state);
+        if (done(s) || i == kSpinRounds) return s;
+        nxos_spin_hint();
     }
-    pthread_mutex_unlock(&g_cv_init_mu);
-    return impl;
+}
+uint32_t spin_write(SRWLOCK* l) {
+    return spin_until(&l->state, [](uint32_t s) { return unlocked(s); });
+}
+// A reader stops at once when the lock is read-held: either it can join, or a writer waits and it must sleep behind it.
+uint32_t spin_read(SRWLOCK* l) {
+    return spin_until(&l->state, [](uint32_t s) { return !write_locked(s); });
+}
+
+// True when a writer asleep on `notify` was woken; false when none was or the host does not say (the PS5), and then the caller
+// wakes the readers too.
+bool wake_writer(SRWLOCK* l) {
+    __atomic_fetch_add(&l->notify, 1, __ATOMIC_RELEASE);
+    return nxos_word_wake_one(&l->notify) > 0;
+}
+
+// After a release left the lock free with waiters (s). A thread that takes the lock in the meantime wakes them at its own release.
+__attribute__((noinline)) void wake_writer_or_readers(SRWLOCK* l, uint32_t s) {
+    if (s == kWritersWaiting) {
+        if (cas(&l->state, &s, 0)) {
+            wake_writer(l);
+            return;
+        }
+        // s: readers may have started waiting too
+    }
+    if (s == (kReadersWaiting | kWritersWaiting)) {
+        if (!cas(&l->state, &s, kReadersWaiting)) return;   // taken: its release wakes them
+        if (wake_writer(l)) return;
+        s = kReadersWaiting;
+    }
+    if (s == kReadersWaiting && cas(&l->state, &s, 0)) nxos_word_wake_all(&l->state);
+}
+
+__attribute__((noinline)) void write_contended(SRWLOCK* l) {
+    uint32_t s = spin_write(l);
+    uint32_t keep_waiting = 0;   // once this thread slept, others may sleep too: the bit stays set when it takes the lock
+    for (;;) {
+        if (unlocked(s)) {
+            if (cas_weak(&l->state, &s, s | kWriteLocked | keep_waiting, __ATOMIC_ACQUIRE)) return;
+            continue;
+        }
+        if (!writers_waiting(s) && !cas(&l->state, &s, s | kWritersWaiting)) continue;
+        keep_waiting = kWritersWaiting;
+        // `notify` before `state`: a release after this read changes `notify`, and the wait below returns at once.
+        const uint32_t seen = __atomic_load_n(&l->notify, __ATOMIC_ACQUIRE);
+        s = load(&l->state);
+        if (unlocked(s) || !writers_waiting(s)) continue;
+        nxos_word_wait(&l->notify, seen, -1);
+        s = spin_write(l);
+    }
+}
+
+__attribute__((noinline)) void read_contended(SRWLOCK* l) {
+    uint32_t s = spin_read(l);
+    for (;;) {
+        if (read_lockable(s)) {
+            if (cas_weak(&l->state, &s, s + kReadLocked, __ATOMIC_ACQUIRE)) return;
+            continue;
+        }
+        if ((s & kHolders) == kMaxReaders) {
+            std::fprintf(stderr, "nxos: SRWLOCK %p: %u readers, the most it counts\n", static_cast<void*>(l), kMaxReaders);
+            abort();
+        }
+        if (!readers_waiting(s) && !cas(&l->state, &s, s | kReadersWaiting)) continue;
+        nxos_word_wait(&l->state, s | kReadersWaiting, -1);
+        s = spin_read(l);
+    }
+}
+
+int64_t mono_ns() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
 }
 
 struct CsImpl {
@@ -100,99 +185,91 @@ CsImpl* cs_get(CRITICAL_SECTION* cs) {
 }  // namespace
 
 void InitializeSRWLock(PSRWLOCK lock) {
-    SrwImpl* impl = srw_get(lock);
-    pthread_mutex_lock(&impl->mu);
-    impl->readers = 0;
-    pthread_cond_broadcast(&impl->cv);
-    pthread_mutex_unlock(&impl->mu);
+    __atomic_store_n(&lock->state, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&lock->notify, 0, __ATOMIC_RELAXED);
 }
 
 void AcquireSRWLockExclusive(PSRWLOCK lock) {
-    SrwImpl* impl = srw_get(lock);
-    pthread_mutex_lock(&impl->mu);
-    while (impl->readers != 0) pthread_cond_wait(&impl->cv, &impl->mu);
-    impl->readers = -1;
-    pthread_mutex_unlock(&impl->mu);
+    uint32_t s = 0;
+    if (!cas_weak(&lock->state, &s, kWriteLocked, __ATOMIC_ACQUIRE)) write_contended(lock);
 }
 
 void ReleaseSRWLockExclusive(PSRWLOCK lock) {
-    SrwImpl* impl = srw_get(lock);
-    pthread_mutex_lock(&impl->mu);
-    impl->readers = 0;
-    pthread_cond_broadcast(&impl->cv);
-    pthread_mutex_unlock(&impl->mu);
+    const uint32_t s = __atomic_sub_fetch(&lock->state, kWriteLocked, __ATOMIC_RELEASE);
+    if (readers_waiting(s) || writers_waiting(s)) wake_writer_or_readers(lock, s);
 }
 
 void AcquireSRWLockShared(PSRWLOCK lock) {
-    SrwImpl* impl = srw_get(lock);
-    pthread_mutex_lock(&impl->mu);
-    while (impl->readers < 0) pthread_cond_wait(&impl->cv, &impl->mu);
-    impl->readers++;
-    pthread_mutex_unlock(&impl->mu);
+    uint32_t s = load(&lock->state);
+    if (!read_lockable(s) || !cas_weak(&lock->state, &s, s + kReadLocked, __ATOMIC_ACQUIRE)) read_contended(lock);
 }
 
 void ReleaseSRWLockShared(PSRWLOCK lock) {
-    SrwImpl* impl = srw_get(lock);
-    pthread_mutex_lock(&impl->mu);
-    if (--impl->readers == 0) pthread_cond_broadcast(&impl->cv);
-    pthread_mutex_unlock(&impl->mu);
+    const uint32_t s = __atomic_sub_fetch(&lock->state, kReadLocked, __ATOMIC_RELEASE);
+    // Readers wait on a read-held lock only behind a waiting writer: the last reader out wakes the writer.
+    if (unlocked(s) && writers_waiting(s)) wake_writer_or_readers(lock, s);
 }
 
 BOOLEAN TryAcquireSRWLockExclusive(PSRWLOCK lock) {
-    SrwImpl* impl = srw_get(lock);
-    pthread_mutex_lock(&impl->mu);
-    if (impl->readers != 0) {
-        pthread_mutex_unlock(&impl->mu);
-        return 0;
-    }
-    impl->readers = -1;
-    pthread_mutex_unlock(&impl->mu);
-    return 1;
+    uint32_t s = load(&lock->state);
+    while (unlocked(s))
+        if (cas_weak(&lock->state, &s, s | kWriteLocked, __ATOMIC_ACQUIRE)) return 1;
+    return 0;
 }
 
 BOOLEAN TryAcquireSRWLockShared(PSRWLOCK lock) {
-    SrwImpl* impl = srw_get(lock);
-    pthread_mutex_lock(&impl->mu);
-    if (impl->readers < 0) {
-        pthread_mutex_unlock(&impl->mu);
-        return 0;
-    }
-    impl->readers++;
-    pthread_mutex_unlock(&impl->mu);
-    return 1;
+    uint32_t s = load(&lock->state);
+    while (read_lockable(s))
+        if (cas_weak(&lock->state, &s, s + kReadLocked, __ATOMIC_ACQUIRE)) return 1;
+    return 0;
 }
 
-void InitializeConditionVariable(PCONDITION_VARIABLE cv) { (void)cv_get(cv); }
+// ==================================================================================================================
+// CONDITION_VARIABLE: a wake count (`seq`) and the number of sleepers (`waiters`)
+//
+// A sleeper counts itself in `waiters`, reads `seq` while it still holds the lock, releases the lock and sleeps while `seq` holds
+// what it read; a wake adds one to `seq` and wakes one or all of the sleepers when `waiters` is not zero. No wake is lost: a waker
+// that changed the caller's condition under the lock did so before the sleeper took the lock (the sleeper then does not sleep) or
+// after it read `seq` (so `seq` differs, and the host's compare-and-sleep returns at once). The sleeper's count-then-read and the
+// waker's add-then-read are sequentially consistent, so a waker that reads `waiters` as 0 added to `seq` before the sleeper read it.
+// A sleeper leaves only when `seq` changed or its time ran out: an early return of the host's wait (a signal: the sampler's stop
+// signal, os_posix_suspend.cpp) sleeps again. As on Win32 a wake may end more than one sleep: every caller re-checks its condition
+// under the lock (kernel_sync.cpp sleep_locked).
+// ==================================================================================================================
+void InitializeConditionVariable(PCONDITION_VARIABLE cv) {
+    __atomic_store_n(&cv->seq, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&cv->waiters, 0, __ATOMIC_RELAXED);
+}
 
-BOOL SleepConditionVariableSRW(PCONDITION_VARIABLE cv, PSRWLOCK lock, DWORD ms, ULONG) {
-    pthread_cond_t* cond = cv_get(cv);
-    SrwImpl* impl = srw_get(lock);
-
-    pthread_mutex_lock(&impl->mu);
-    if (impl->readers != -1) {
-        // Not held exclusively: the Win32 contract is broken at the call site. Releasing `readers` would corrupt the
-        // lock, so report failure instead of pretending.
-        pthread_mutex_unlock(&impl->mu);
+BOOL SleepConditionVariableSRW(PCONDITION_VARIABLE cv, PSRWLOCK lock, DWORD ms, ULONG flags) {
+    const bool shared = (flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0;
+    const uint32_t s = load(&lock->state);
+    if (shared ? unlocked(s) || write_locked(s) : !write_locked(s)) {
+        // Not held in the mode the flags name: the Win32 contract is broken at the call site. Releasing the lock would corrupt
+        // it, so report failure instead of pretending.
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    impl->readers = 0;   // release the write lock, still holding mu: atomic with the wait below
-    pthread_cond_broadcast(&impl->cv);
+    const int64_t end = ms == INFINITE ? 0 : mono_ns() + static_cast<int64_t>(ms) * 1000000;
+    __atomic_fetch_add(&cv->waiters, 1, __ATOMIC_SEQ_CST);
+    const uint32_t seen = __atomic_load_n(&cv->seq, __ATOMIC_SEQ_CST);
+    if (shared) ReleaseSRWLockShared(lock);
+    else ReleaseSRWLockExclusive(lock);
 
-    int rc;
-    if (ms == INFINITE) {
-        rc = pthread_cond_wait(cond, &impl->mu);
-    } else {
-        struct timespec dl;
-        make_deadline(&dl, ms);
-        rc = pthread_cond_timedwait(cond, &impl->mu, &dl);
+    bool timed_out = false;
+    while (__atomic_load_n(&cv->seq, __ATOMIC_ACQUIRE) == seen) {
+        int64_t left = -1;
+        if (ms != INFINITE && (left = end - mono_ns()) <= 0) {
+            timed_out = true;
+            break;
+        }
+        nxos_word_wait(&cv->seq, seen, left);
     }
-    // Reacquire the write lock while still holding mu.
-    while (impl->readers != 0) pthread_cond_wait(&impl->cv, &impl->mu);
-    impl->readers = -1;
-    pthread_mutex_unlock(&impl->mu);
+    __atomic_fetch_sub(&cv->waiters, 1, __ATOMIC_RELAXED);
 
-    if (rc == ETIMEDOUT) {
+    if (shared) AcquireSRWLockShared(lock);
+    else AcquireSRWLockExclusive(lock);
+    if (timed_out) {
         SetLastError(ERROR_TIMEOUT);
         return FALSE;
     }
@@ -205,15 +282,13 @@ BOOL SleepConditionVariableCS(PCONDITION_VARIABLE, PCRITICAL_SECTION, DWORD) {
 }
 
 void WakeConditionVariable(PCONDITION_VARIABLE cv) {
-    // A never-used condition variable has no waiter: signalling it is a no-op, and every caller re-checks a flag
-    // under the lock before waiting (kernel_sync.cpp block_on_wake, os/sync.cpp wait_step), so nothing is lost.
-    pthread_cond_t* impl = static_cast<pthread_cond_t*>(__atomic_load_n(&cv->impl, __ATOMIC_ACQUIRE));
-    if (impl) pthread_cond_signal(impl);
+    __atomic_fetch_add(&cv->seq, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&cv->waiters, __ATOMIC_SEQ_CST) != 0) nxos_word_wake_one(&cv->seq);
 }
 
 void WakeAllConditionVariable(PCONDITION_VARIABLE cv) {
-    pthread_cond_t* impl = static_cast<pthread_cond_t*>(__atomic_load_n(&cv->impl, __ATOMIC_ACQUIRE));
-    if (impl) pthread_cond_broadcast(impl);
+    __atomic_fetch_add(&cv->seq, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&cv->waiters, __ATOMIC_SEQ_CST) != 0) nxos_word_wake_all(&cv->seq);
 }
 
 // ==================================================================================================================
@@ -333,8 +408,8 @@ BOOL ResetEvent(HANDLE h) {
     return TRUE;
 }
 
-// Named mutexes: kernel/sched.cpp picks a scheduler slot through one and tests for ERROR_ALREADY_EXISTS; fs_volume.cpp
-// opens and closes one around every save commit. A name stays in the list while a handle to it is open: the last
+// Named mutexes: kernel/sched.cpp picks a scheduler slot through one and tests for ERROR_ALREADY_EXISTS; fs_journal.h
+// RootLock opens and closes one around every save commit. A name stays in the list while a handle to it is open: the last
 // CloseHandle takes it out under the list's lock, so a later create never finds a deleted object (it used to, and
 // retained and returned freed memory from the second save commit on). Each name in the list also holds its claim in
 // os_posix_named.cpp, which is what other processes see; it is dropped (the fd closed) under the same lock, so a create

@@ -34,9 +34,9 @@ namespace stdfs = std::filesystem;
 constexpr uint32_t kSaveMagic = 0x31227687;
 constexpr size_t kEndAt = 0x10;                 // u32: end of the zlib stream (header + compressed length), 0 when stored whole
 constexpr size_t kMinHeader = 0x40;             // the smallest header (SYDAT, SCSHDAT)
-constexpr const char* kStamp = "stamp.json";    // coop_save.rs STAMP
-constexpr const char* kPeers = "peers.json";    // coop_save.rs PEERS
-constexpr const char* kIncoming = "incoming";
+constexpr const char* kStamp = save_files::kCoopStampFile;
+constexpr const char* kPeers = save_files::kCoopPeersFile;
+constexpr const char* kIncoming = save_files::kCoopIncomingFolder;
 constexpr const char* kReady = "ready.txt";     // a received copy is whole and checked: its moves may run
 constexpr int kCommitWaitMs = 10000;            // apply() waits this long at most for a pending commit of the game to finish
 

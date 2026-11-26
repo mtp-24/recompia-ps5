@@ -8,6 +8,7 @@
 
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/perf_report.h"
+#include "nxrt/platform.h"
 
 namespace nxrt::play {
 namespace detail {
@@ -66,7 +67,11 @@ std::string describe() {
 
 }  // namespace
 
-void perf_settings_register() { perf::set_settings_source(&describe); }
+void perf_settings_register() {
+    perf::set_settings_source(&describe);
+    perf::set_scene_scale_source([] { return extras::upscale_scene_scale(); });
+    perf::set_refresh_source([] { return platform::display_refresh_hz(); });
+}
 
 }  // namespace detail
 }  // namespace nxrt::play

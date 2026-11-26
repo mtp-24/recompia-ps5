@@ -268,8 +268,15 @@ PromptStyle auto_style(LastDevice last, int last_pad_kind, int connected_pad_kin
     };
     // A handheld is played with its own controls: its trackpad, touchscreen and on-screen keyboard reach the game as mouse and keyboard
     // input, which would switch the prompts to keyboard keys (the title screen showed Enter for A on a Legion Go S). There the built-in
-    // pad (Xbox layout) decides; [prompts] style keyboard still shows keys.
-    if (host_is_handheld()) return last == LastDevice::Pad ? from_kind(last_pad_kind) : connected_pad_kind >= 0 ? from_kind(connected_pad_kind) : PromptStyle::Xbox;
+    // pad (Xbox layout) decides; [prompts] style keyboard still shows keys. A machine played without a keyboard and a mouse (a console:
+    // host_profile keyboard_mouse) likewise: before any input the connected pad decides, not the keyboard (the PS5's title screen
+    // showed keyboard keys until the DualSense was pressed), and with none connected yet the machine's own pad (own_pad_kind: the
+    // PS5's DualSense, which may connect after the title starts), else Xbox.
+    if (host_is_handheld() || !host_profile().keyboard_mouse) {
+        if (last == LastDevice::Pad) return from_kind(last_pad_kind);
+        if (connected_pad_kind >= 0) return from_kind(connected_pad_kind);
+        return host_profile().own_pad_kind >= 0 ? from_kind(host_profile().own_pad_kind) : PromptStyle::Xbox;
+    }
     switch (last) {
         case LastDevice::KeyboardMouse: return PromptStyle::Keyboard;
         case LastDevice::Pad: return from_kind(last_pad_kind);

@@ -338,8 +338,3 @@ DWORD GetLastError(void);
 void SetLastError(DWORD err);
 void nxos_set_error_from_errno(int err);
 
-// The MSVC CRT's localtime_s takes (tm*, const time_t*); POSIX's localtime_r takes (const time_t*, tm*). Same result,
-// zero on success. Only the C++ call sites use it (games/pkp/pkp_save_uuid.cpp).
-#if defined(__cplusplus)
-inline int localtime_s(struct tm* out, const time_t* t) { return localtime_r(t, out) ? 0 : -1; }
-#endif

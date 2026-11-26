@@ -23,6 +23,8 @@ struct SinkStats {
     uint32_t queued_peak_frames = 0;   // most frames queued at one time (sinks that can measure it)
     uint32_t queued_low_frames = 0;    // fewest frames queued after playback had started (the margin against an underrun)
     uint32_t sample_rate = 0;          // the rate of the last open() (0: never opened); turns frame counts into milliseconds
+    uint64_t device_errors = 0;        // buffers the output device refused (sinks that can tell)
+    uint64_t frames_played = 0;        // queued frames the output device took (sinks that can tell; silence it was given is not counted)
 };
 
 class AudioSink {
@@ -76,6 +78,9 @@ std::shared_ptr<AudioSink> make_coreaudio_sink();
 // The SDL3 sink (src/services/audio_sdl3.cpp): a device-bound audio stream on the default output device, or on [audio] device.
 // Linux only, and nullptr when the build has no SDL3 (no graphics shell); it is also the platform's output-device list.
 std::shared_ptr<AudioSink> make_sdl3_sink();
+// The PS5 sink (src/services/audio_ps5.cpp): the console's main output through sceAudioOut, 48 kHz stereo (5.1 is folded to stereo).
+// PS5 only.
+std::shared_ptr<AudioSink> make_ps5_sink();
 // A simulated device: consumes queued frames at the sample rate (times 1 + skew_ppm / 1e6) on the host clock, counts the times it
 // ran dry and the lowest and highest queue level. No output. [audio] sink = paced ([audio] paced_ppm sets the skew); what the tests and
 // the underrun checks run on when no audio device is present. src/services/audio_paced.cpp.

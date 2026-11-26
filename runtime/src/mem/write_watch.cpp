@@ -77,6 +77,19 @@ std::atomic<uint64_t> g_guard_faults{0};   // accesses that hit a guarded page
 std::atomic<GuardHandler> g_guard_fn{nullptr};
 std::mutex g_mu;                       // create / destroy
 PVOID g_veh = nullptr;
+// Protection changes the tracker makes (each one at least one system call). ro: any protection but read-write (arming, guarding, and
+// putting back a foreign page's protection), rw: making pages writable again. prot_ro_pages counts 4 KiB guest pages. Atomics only: the
+// fault handler calls it.
+std::atomic<uint64_t> g_prot_ro{0}, g_prot_rw{0}, g_prot_ro_pages{0};
+BOOL ww_protect(void* a, SIZE_T n, DWORD p, DWORD* was) {
+    if (p == PAGE_READWRITE) {
+        g_prot_rw.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_prot_ro.fetch_add(1, std::memory_order_relaxed);
+        g_prot_ro_pages.fetch_add(n / kPage, std::memory_order_relaxed);
+    }
+    return VirtualProtect(a, n, p, was);
+}
 
 // Operating-system writes in progress (OsWriteScope): arm() leaves these ranges alone, so a page cannot become read-only between the
 // release in before_os_write and the end of the ReadFile that fills it. When every slot is taken, g_os_overflow stops all arming.
@@ -220,11 +233,11 @@ bool release_page(Region* r, uint64_t page) {
     if (old & b) {
         bool ok = true;
         DWORD was = 0;
-        if (!VirtualProtect(reinterpret_cast<void*>(addr), len, PAGE_READWRITE, &was)) {
+        if (!ww_protect(reinterpret_cast<void*>(addr), len, PAGE_READWRITE, &was)) {
             ok = false;
         } else if ((was & 0xff) != PAGE_READONLY) {    // somebody else set this protection: give it back and let the fault through
             DWORD tmp = 0;
-            VirtualProtect(reinterpret_cast<void*>(addr), len, was, &tmp);
+            ww_protect(reinterpret_cast<void*>(addr), len, was, &tmp);
             ok = false;
         }
         rel.fetch_sub(1, std::memory_order_seq_cst);
@@ -283,7 +296,7 @@ void unguard_locked(Region* r, uint64_t first, uint64_t count) {
         while (q < first + count && test(r->guard.get(), q)) ++q;
         // protection first, then the bit: a fault that finds the bit clear must find the page accessible (the read path takes no lock)
         DWORD was = 0;
-        VirtualProtect(reinterpret_cast<void*>(r->base + p * kPage), static_cast<SIZE_T>((q - p) * kPage), PAGE_READONLY, &was);
+        ww_protect(reinterpret_cast<void*>(r->base + p * kPage), static_cast<SIZE_T>((q - p) * kPage), PAGE_READONLY, &was);
         set_bits(r->guard.get(), p, q - p, false);
         p = q;
     }
@@ -396,10 +409,14 @@ struct Gauges {
     Gauges() {
         nxrt::gauge_register("mem.ww.faults", [] { return static_cast<int64_t>(g_faults.load(std::memory_order_relaxed)); });
         nxrt::gauge_register("mem.ww.regions", [] { return static_cast<int64_t>(g_live.load(std::memory_order_relaxed)); });
+        nxrt::gauge_register("mem.ww.prot_ro_calls", [] { return static_cast<int64_t>(g_prot_ro.load(std::memory_order_relaxed)); });
+        nxrt::gauge_register("mem.ww.prot_ro_pages", [] { return static_cast<int64_t>(g_prot_ro_pages.load(std::memory_order_relaxed)); });
+        nxrt::gauge_register("mem.ww.prot_rw_calls", [] { return static_cast<int64_t>(g_prot_rw.load(std::memory_order_relaxed)); });
     }
     ~Gauges() {
         nxrt::gauge_unregister("mem.ww.faults");
         nxrt::gauge_unregister("mem.ww.regions");
+        for (const char* n : {"mem.ww.prot_ro_calls", "mem.ww.prot_ro_pages", "mem.ww.prot_rw_calls"}) nxrt::gauge_unregister(n);
     }
 };
 Gauges g_gauges;
@@ -464,7 +481,7 @@ void region_destroy(Region* r) {
         set_bits(r->prot.get(), p, q - p, false);
         set_bits(r->guard.get(), p, q - p, false);
         DWORD was = 0;
-        VirtualProtect(reinterpret_cast<void*>(r->base + p * kPage), static_cast<SIZE_T>((q - p) * kPage), PAGE_READWRITE, &was);
+        ww_protect(reinterpret_cast<void*>(r->base + p * kPage), static_cast<SIZE_T>((q - p) * kPage), PAGE_READWRITE, &was);
         p = q;
     }
     }
@@ -504,7 +521,7 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
     set_bits(r->prot.get(), first, count, true);
     set_bits(r->valid.get(), first, count, true);
     DWORD was = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n), PAGE_READONLY, &was)) {
+    if (!ww_protect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n), PAGE_READONLY, &was)) {
         set_bits(r->valid.get(), first, count, false);
         set_bits(r->prot.get(), first, count, false);
         return false;
@@ -536,7 +553,7 @@ uint64_t owner_write_begin(Region* r, uint64_t first, uint64_t count) {
     while (n < count && test(r->valid.get(), first + n) && test(r->prot.get(), first + n) && !test(r->guard.get(), first + n)) ++n;
     if (!n) return 0;
     DWORD was = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(r->base + first * kPage), static_cast<SIZE_T>(n * kPage), PAGE_READWRITE, &was)) return 0;
+    if (!ww_protect(reinterpret_cast<void*>(r->base + first * kPage), static_cast<SIZE_T>(n * kPage), PAGE_READWRITE, &was)) return 0;
     set_bits(r->valid.get(), first, n, false);
     set_bits(r->prot.get(), first, n, false);
     return n;
@@ -561,8 +578,8 @@ bool guard(Region* r, uint64_t first, uint64_t count) {
     if (os_write_overlaps(a, a + n)) return false;
     set_bits(r->guard.get(), first, count, true);
     DWORD was = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n), PAGE_NOACCESS, &was)) {
-        VirtualProtect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n), PAGE_READONLY, &was);
+    if (!ww_protect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n), PAGE_NOACCESS, &was)) {
+        ww_protect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n), PAGE_READONLY, &was);
         set_bits(r->guard.get(), first, count, false);
         return false;
     }
@@ -717,7 +734,7 @@ void forget(uint64_t addr, uint64_t size, bool ban) {
         for (uint64_t q = first; q < first + count; ++q)           // guarded pages: read-only first (the owner's newer copy is dropped)
             if (test(r->guard.get(), q)) {              // protection first, then the bit (see unguard_locked)
                 DWORD was = 0;
-                VirtualProtect(reinterpret_cast<void*>(r->base + q * kPage), kPage, PAGE_READONLY, &was);
+                ww_protect(reinterpret_cast<void*>(r->base + q * kPage), kPage, PAGE_READONLY, &was);
                 r->guard[q >> 6].fetch_and(~bit(q), std::memory_order_acq_rel);
             }
         for (uint64_t q = first; q < first + count; ++q)           // armed pages go back to read-write (the caller may then set its own)

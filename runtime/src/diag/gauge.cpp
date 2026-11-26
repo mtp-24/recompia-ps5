@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Gauges and the soak sampler (declared in nxrt/gauge.h).
 #include "nxrt/gauge.h"
+#include "bench.h"
 #include "host_probe.h"
 #include "perf_report.h"
 #include "thread_cpu.h"
@@ -167,6 +168,7 @@ std::string format_event(const HitchEvent& ev, size_t others) {
     out += b;
     snprintf(b, sizeof b, "; game ms: longest gap between presents %.1f", (double)ev.game_gap * 1000.0 / qpc_freq());
     game = b;
+    part(game, "frame limiter", kHpGameLimiter);
     part(game, "present back pressure", kHpGameBackpressure);
     part(game, "GPU sync waits (all threads)", kHpGameSyncWait);
     {   // the presenting game thread's system calls (IPC = services and file reads, waits); the rest of its gap is guest code on the CPU
@@ -257,6 +259,7 @@ void monitor_run(double summary_s) {
                 NXLOG_W("hitch", "no frame presented in the last %.1f s", summary_s);
             }
             diag::perf_tick(summary_s);
+            diag::bench_tick(summary_s);   // after the thread CPU table: the benchmark takes its figures of the same tick
         }
     }
 }
@@ -270,7 +273,22 @@ struct Sampler {
     std::condition_variable cv;
     bool stop = false;
     FILE* f = nullptr;
+    std::string path;
+    uint64_t max_bytes = 0;   // [diag] soak_max_mb: past it the file becomes <path>.1 (one kept) and a new one starts; 0 = no cap
 };
+
+// The file past its cap: kept once as <path>.1 (an older one goes), and a new file started. Soak thread only.
+void rotate_soak(Sampler& s) {
+    if (!s.max_bytes || !s.f) return;
+    const long at = ftell(s.f);
+    if (at < 0 || static_cast<uint64_t>(at) < s.max_bytes) return;
+    fclose(s.f);
+    const std::string old = s.path + ".1";
+    std::remove(old.c_str());
+    std::rename(s.path.c_str(), old.c_str());
+    s.f = fopen(s.path.c_str(), "ab");
+    if (!s.f) NXLOG_W("diag", "soak: cannot open %s again after keeping %s: the sampler stops writing", s.path.c_str(), old.c_str());
+}
 Sampler& smp() {
     static Sampler* s = new Sampler;
     return *s;
@@ -338,8 +356,10 @@ void run(double interval_s, double t0) {
             line += buf;
         }
         line += "}\n";
+        if (!s.f) continue;
         fwrite(line.data(), 1, line.size(), s.f);
         fflush(s.f);
+        rotate_soak(s);
     }
 }
 
@@ -366,6 +386,15 @@ std::vector<std::pair<std::string, int64_t>> gauge_read_all() {
     return out;
 }
 
+bool gauge_read(const std::string& name, int64_t* value) {
+    Registry& r = reg();
+    std::lock_guard<std::mutex> lk(r.m);
+    const auto it = r.g.find(name);
+    if (it == r.g.end()) return false;
+    *value = it->second();
+    return true;
+}
+
 GaugeCounter::GaugeCounter(const char* name) : name_(name) {
     gauge_register(name, [this] { return get(); });
 }
@@ -379,6 +408,8 @@ void soak_note_frame() {
     g_ring_n.store(n + 1, std::memory_order_release);
     hitch_on_frame(t, prev_t, n + 1);
     diag::perf_frame(t);
+    diag::bench_frame(t);
+    diag::thread_cpu_publish();   // the presenting thread's CPU time, where the host cannot read it from another thread
 }
 
 uint64_t hitch_ticks() { return qpc::ticks(); }
@@ -516,6 +547,8 @@ void soak_start() {
         NXLOG_W("diag", "soak: cannot open %s", path.c_str());
         return;
     }
+    s.path = path;
+    s.max_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("diag", "soak_max_mb", 0))) << 20;
     const double iv = std::max(0.5, config_get_double("diag", "soak_interval_s", 10.0));
     s.stop = false;
     const double t0 = (double)qpc::ticks() / qpc_freq();

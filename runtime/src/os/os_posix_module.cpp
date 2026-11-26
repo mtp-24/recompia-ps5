@@ -150,6 +150,8 @@ DWORD nxos_get_module_file_name(HMODULE mod, char* out, DWORD cap) {
         char buf[4096];
         uint32_t n = static_cast<uint32_t>(sizeof buf);
         if (_NSGetExecutablePath(buf, &n) == 0) path = buf;
+#elif defined(NXRT_PS5)
+        path = "/app0/eboot.bin";   // a title's program is always its folder's eboot.bin, and the title sees its folder as /app0
 #else
         char buf[4096];
         const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);

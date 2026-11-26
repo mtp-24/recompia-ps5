@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nxrt/log.h"
 
+#include "log_stderr_queue.h"
 #include "nxrt/config.h"
+#include "nxrt/platform_facts.h"
 #include "nxrt/qpc.h"
 #include "nxrt/text.h"
 
@@ -62,18 +64,33 @@ struct Resolved {
     int keep_launches;
 };
 
-// Final settings: env > [log] config keys > options. Reads config, so it must be called without g_mu held.
+// The host's defaults when nothing names a log file: nxrt.log in the working directory. A PS5 title has no file by default and sends
+// every line to stderr, which it writes to the kernel log (os_ps5_title.cpp): it cannot see /data, and a line logged before the game
+// folder is known (a start-up error) would otherwise try a file in whatever directory the kernel started it in.
+constexpr const char* kHostLogPath = facts::kLogIsStderr ? "" : "nxrt.log";
+constexpr bool kHostStderrAll = facts::kLogIsStderr;
+
+// Final settings: env > [log] config keys > options > the host's defaults. Reads config, so it must be called without g_mu held.
 Resolved resolve(const LogOptions& opt) {
     Resolved r{};
-    r.path = opt.path ? opt.path : "nxrt.log";
+    r.path = opt.path ? opt.path : kHostLogPath;
     r.level = opt.level;
     r.to_stderr = opt.to_stderr;
-    r.stderr_all = opt.stderr_all;
+    r.stderr_all = opt.stderr_all || kHostStderrAll;
     r.keep_launches = opt.keep_launches < 1 ? 1 : (opt.keep_launches > kLogKeepMax ? kLogKeepMax : opt.keep_launches);
     if (const char* e = std::getenv("NXRT_LOG")) {
         r.path = e;
     } else if (config_has("log", "path")) {
         r.path = config_get_str("log", "path");
+    }
+    // [log] stderr: what goes to stderr too. warn (Warn and above), all (every line: a host where stderr is the log, the PS5's klog),
+    // off. Anything else leaves the options' choice.
+    if (config_has("log", "stderr")) {
+        const std::string v = config_get_str("log", "stderr");
+        if (v == "warn" || v == "all" || v == "off") {
+            r.to_stderr = v != "off";
+            r.stderr_all = v == "all";
+        }
     }
     if (const char* e = std::getenv("NXRT_LOG_LEVEL")) {
         r.level = log_parse_level(e, r.level);
@@ -162,6 +179,9 @@ double log_elapsed() {   // lock-free: the journal's hot hooks call it (a flush 
     return seconds_since_init();
 }
 
+size_t log_stderr_pending() { return facts::kLogIsStderr ? log_stderr::pending() : 0; }
+uint32_t log_stderr_drain_ms() { return facts::kLogIsStderr ? log_stderr::drain_ms() : 0; }
+
 const char* log_path() {
     std::lock_guard<std::recursive_mutex> g(g_mu);
     return g_path.c_str();  // valid until the next log_init or log_shutdown
@@ -248,7 +268,12 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap) {
         }
     }
     if (g_to_stderr && (g_stderr_all || li <= static_cast<int>(LogLevel::Warn))) {
-        std::fprintf(stderr, "%s\n", line.c_str());
+        if constexpr (facts::kLogIsStderr) {
+            line += '\n';
+            log_stderr::write(std::move(line));   // a slow channel: a thread of its own writes it (log_stderr_queue.h)
+        } else {
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
     }
 }
 

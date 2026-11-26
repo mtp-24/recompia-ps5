@@ -25,6 +25,8 @@ void event(uint16_t zone, uint64_t t0, uint64_t t1, uint32_t arg = 0);
 void mark(const char* name, uint32_t arg = 0);
 void frame();                              // the "frame" mark (one per presented frame); also feeds the stall sampler
 void start_from_config();                  // reads [prof] trace / trace_events; a no-op when unset or already started
+// [prof] trace set and stall_ms > 0: the stall dumps stop every registered thread for its host stack (diag_thread_dump). Any thread.
+bool stall_dumps_configured();
 void stop();                               // final flush
 
 // Cheap stamps for hot paths (per-draw scopes, the render-thread split): the TSC, converted to time only when reported. tsc_to_ns
